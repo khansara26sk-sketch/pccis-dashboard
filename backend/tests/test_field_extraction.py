@@ -431,3 +431,53 @@ def test_field_specific_confidences():
 
     # needs_review fields have discounted confidence
     assert 30.0 <= res.field_confidences.get("batch_number") <= 70.0
+
+def test_product_of_india_is_not_product_name():
+    text = """PRODUCT OF INDIA
+GAJANAN AGRO FOODS PVT LTD"""
+
+    result = extract_product_fields(text)
+
+    assert result.product_name is None
+    assert result.country_of_origin == "India"
+def test_sample_04_shri_hari_real_ocr_extraction():
+    """Regression test using the actual OCR text from Shri Hari Masala."""
+
+    text = """RECIPE OF PANIPURI:
+Take two litre cold water, 50g mint leaves, green chilli chutney,
+add complete masala from the packet and Pani Puri Pani is ready.
+Use 'Shri Hari Khati Mithee Chutney Masala for Spicy-Sweet Pani Puri.
+INGREDIENTS: BLACK SALT, SUGAR, SALT, CHILLIES, MINT, CITRIC ACID.
+M.R.P. (Incl. of all taxes)
+USE BEFORE 12 MONTHS FROM THE DATE OF PKG.
+t i 50g
+DEC-2020
+Batch No Pkg. Date
+CUSTOMER CARE NO.: 94092 00015
+E-mail: info@shriharimasala.com
+www.shriharimasala.com
+Manufactured & Packed By:
+SHRI HARI MASALA
+Jetex Compound, B/H Telephone Exchange,
+Godhra Road, At Pratappura,
+HALOL
+(Dist Panchmahal) Gujarat, INDIA."""
+
+    result = extract_product_fields(text)
+
+    assert result.product_name is not None
+    assert "Shri Hari" in result.product_name
+    assert result.manufacturer == "SHRI HARI MASALA"
+    assert result.net_quantity == "50g"
+    assert result.consumer_care is not None
+    assert "94092 00015" in result.consumer_care
+    assert "info@shriharimasala.com" in result.consumer_care
+    assert result.address is not None
+    assert "Jetex Compound" in result.address
+    assert "Gujarat" in result.address
+
+    # Pkg. Date must not be silently treated as manufacturing date.
+    assert result.manufacturing_date is None
+
+    # Relative shelf-life text is not a printed expiry date.
+    assert result.expiry_date is None

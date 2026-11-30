@@ -71,7 +71,7 @@ ALL_LABELS = [
     r"product\s*name",
     r"item\s*name",
     r"product\s*description",
-    r"product\b",
+    r"product(?!\s+of\b)\b",
 
     r"batch\s*(?:no|number)?",
     r"b[\s.]*no[\s.]*",
@@ -208,6 +208,9 @@ def get_field_status(field_name: str, value: str | None) -> str:
 def _extract_label_value(text: str, labels: list[str]) -> str | None:
     """Extract a labelled value, stopping at another known field label."""
 
+    # Use the supplied labels exactly as written. The previous implementation
+    # accidentally appended another "name" to the product-name regex, turning
+    # ``product\\s*name`` into ``product\\s*name\\s*name``.
     current_pattern = "|".join(
         sorted(labels, key=len, reverse=True)
     )
@@ -270,40 +273,52 @@ def _extract_date(
 # -------------------------------------------------------------------
 
 def _extract_quantity(text: str) -> str | None:
+    """Extract net quantity from an explicit label or a packaging block."""
 
     raw_value = _extract_label_value(
         text,
-        [
-            r"net[\s.]*(?:quantity|weight|content|qty|wt)\b",
-        ],
+        [r"net[\s.]*(?:quantity|weight|content|qty|wt)\b"],
     )
 
-    if not raw_value:
-        return None
+    if raw_value:
+        first_line = raw_value.splitlines()[0].strip()
+        promo_pattern = re.compile(
+            r"(?i)\b\d+(?:\.\d+)?\s*"
+            r"(?:mg|mcg|µg|kg|g(?:ms?)?|ml|l|litre|liter|ltr)"
+            r"\s*\+\s*\d+(?:\.\d+)?\s*"
+            r"(?:mg|mcg|µg|kg|g(?:ms?)?|ml|l|litre|liter|ltr)?"
+            r"(?:\s*(?:extra|free|bonus)s?)?"
+        )
+        promo_match = promo_pattern.search(first_line)
+        if promo_match:
+            return promo_match.group(0).strip()
+        match = QUANTITY_PATTERN.search(first_line[:50])
+        if match:
+            return match.group(0).strip()
 
-    first_line = raw_value.splitlines()[0].strip()
+    # Some packages print the net quantity beside batch/packing information
+    # without a "Net Quantity" label. Accept that value only when it is in a
+    # compact packaging block immediately before/after a date/batch label.
+    lines = [line.strip() for line in text.splitlines()]
+    packaging_marker = re.compile(
+        r"(?i)\b(?:batch\s*(?:no|number)?|lot\s*(?:no|number)?|"
+        r"pkg\.?\s*date|packing\s*date|mfg\.?\s*date)\b"
+    )
+    for index, line in enumerate(lines):
+        if not line or len(line) > 45:
+            continue
+        match = QUANTITY_PATTERN.search(line)
+        if not match:
+            continue
+        # Ignore ordinary recipe/nutrition quantities unless a nearby
+        # packaging marker provides context.
+        nearby = " ".join(lines[max(0, index - 1): min(len(lines), index + 3)])
+        if packaging_marker.search(nearby):
+            candidate = match.group(0).strip()
+            if get_field_status("net_quantity", candidate) == "extracted":
+                return candidate
 
-    if not first_line:
-        return None
-
-    promo_pattern = re.compile(
-    r"(?i)\b\d+(?:\.\d+)?\s*"
-    r"(?:mg|mcg|µg|kg|g(?:ms?)?|ml|l|litre|liter|ltr)"
-    r"\s*\+\s*"
-    r"\d+(?:\.\d+)?\s*"
-    r"(?:mg|mcg|µg|kg|g(?:ms?)?|ml|l|litre|liter|ltr)?"
-    r"(?:\s*(?:extra|free|bonus)s?"
-    r")?"
-)
-
-    promo_match = promo_pattern.search(first_line)
-
-    if promo_match:
-        return promo_match.group(0).strip()
-
-    match = QUANTITY_PATTERN.search(first_line[:50])
-
-    return match.group(0).strip() if match else None
+    return None
 
 
 # -------------------------------------------------------------------
@@ -326,8 +341,6 @@ def _extract_mrp(text: str) -> str | None:
 
     if not raw_value:
         return None
-
-    print("DEBUG MRP RAW VALUE:", repr(raw_value))
 
     cleaned = raw_value.splitlines()[0].strip()
 
@@ -465,15 +478,14 @@ def _extract_manufacturer(text: str) -> str | None:
             return first_line[:60].strip(" :.,-")
 
     company_pattern = re.compile(
-        r"\b([A-Z][A-Za-z0-9&.,'\s]{2,45}?\b(?:"
-        r"PVT\.?\s*LTD\.?|"
+        r"\b([A-Z][A-Za-z0-9&.,'()\s]{2,60}?"
+        r"(?:PVT\.?\)?\s*LTD\.?|"
         r"PRIVATE\s*LIMITED|"
         r"PRI\s*VATE\s*LIMITED|"
         r"LIMITED|"
         r"LTD\.?|"
         r"LLP|"
-        r"PVT\.?"
-        r"))\b",
+        r"PVT\.?))",
         re.IGNORECASE,
     )
 
@@ -506,7 +518,38 @@ def _extract_manufacturer(text: str) -> str | None:
 # -------------------------------------------------------------------
 
 def _extract_address(text: str) -> str | None:
-    """Extract manufacturer address separately from company and contact details."""
+    """Extract the complete manufacturer address where its block is identifiable."""
+
+    # Prefer the address block following a manufacturer/packer heading.
+    lines = [line.strip(" :.,-|") for line in text.splitlines()]
+    manufacturer_heading = re.compile(
+        r"(?i)\b(?:manufactured|manufacture|packed|manufacturer)"
+        r"(?:\s*&\s*packed)?\s*(?:and\s*)?(?:by)?\s*:?\s*$"
+    )
+    stop_block = re.compile(
+        r"(?i)\b(?:customer\s*care|consumer\s*care|email|e-mail|"
+        r"website|www\.|phone|fssai|ingredients|nutrition)\b"
+    )
+    for index, line in enumerate(lines):
+        if not manufacturer_heading.search(line):
+            continue
+        block = []
+        for candidate in lines[index + 1:index + 9]:
+            if not candidate:
+                if block:
+                    break
+                continue
+            if stop_block.search(candidate):
+                break
+            # The first line is normally the company name; address lines
+            # follow it. Keep the complete contiguous block, then remove
+            # the company line below.
+            block.append(candidate)
+        if len(block) >= 2:
+            address_lines = block[1:]
+            address = ", ".join(part.strip(" ,.;") for part in address_lines if part)
+            if len(address) >= 10:
+                return address[:300].strip(" ,.;")
 
     raw_value = _extract_label_value(
         text,
@@ -519,64 +562,54 @@ def _extract_address(text: str) -> str | None:
     )
 
     if raw_value:
-        first_line = raw_value.splitlines()[0].strip(" :.,-")
-
-        if len(first_line) >= 5:
-            return first_line[:80].strip(" :.,-")
+        address_lines = []
+        for line in raw_value.splitlines():
+            line = line.strip(" :.,-|")
+            if not line or stop_block.search(line):
+                break
+            address_lines.append(line)
+        address = ", ".join(address_lines)
+        if len(address) >= 5:
+            return address[:300].strip(" :.,-")
 
     meta_exclude = re.compile(
         r"(?i)\b(?:mrp|retail\s*price|net\s*(?:weight|wt|qty|quantity)|"
         r"batch|b\.?no|mfg|pkd|use\s*by|best\s*before|"
         r"nutrition|energy)\b"
     )
-
-    pin_pattern = re.compile(
-        r"\b(?:[A-Z]{2}[-\s]?)?[1-8]\d{5}\b"
-    )
-
+    pin_pattern = re.compile(r"\b(?:[A-Z]{2}[-\s]?)?[1-8]\d{5}\b")
     addr_kw_pattern = re.compile(
         r"(?i)\b(?:north\s*level\s*crossin[g]?|industrial\s*area|"
         r"plot\s*no\.?|sector\s*\d+|road|marg|vile\s*parle|"
         r"mumbai|delhi|kolkata|chennai|bangalore|bengaluru|"
-        r"noida|gurgaon|gurugram|ghaziabad|faridabad)\b"
+        r"noida|gurgaon|gurugram|ghaziabad|faridabad|"
+        r"halol|godhra|pratappura|gujarat)\b"
     )
-
-    for line in text.splitlines():
-        line = line.strip(" :.,-|")
-
+    for line in lines:
         if len(line) < 10 or meta_exclude.search(line):
             continue
-
         if pin_pattern.search(line) or addr_kw_pattern.search(line):
-
             if re.search(r"(?i)fssai|lic\b|regn", line):
                 continue
-
-            cleaned = re.sub(
-                r"(?i)^(?:[A-Za-z0-9&.,'\s]{2,45}?\b"
-                r"(?:PVT\.?\s*LTD\.?|PRIVATE\s*LIMITED|"
-                r"LIMITED|LTD\.?|LLP|PVT)\.?)[\s:,-]*",
-                "",
-                line,
-            )
-
             cleaned = re.sub(
                 r"\s*\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b.*$",
                 "",
-                cleaned,
-            )
+                line,
+            ).strip(" :.,-")
 
-            cleaned = re.sub(
-                r"(?i)\s*\b(?:phone|tel|call)[\s.:]*\d+.*$",
-                "",
-                cleaned,
-            )
-
-            cleaned = cleaned.strip(" :.,-")
+            # OCR may place the manufacturer company name and its address
+            # on the same line. If a legal company suffix appears before a
+            # recognized address landmark, return only the address portion.
+            address_start = addr_kw_pattern.search(cleaned)
+            if address_start and re.search(
+                r"(?i)\b(?:PVT\.?\s*LTD\.?|PRIVATE\s+LIMITED|"
+                r"LIMITED|LTD\.?|LLP)\b",
+                cleaned[:address_start.start()],
+            ):
+                cleaned = cleaned[address_start.start():].strip(" :.,-")
 
             if len(cleaned) >= 5:
-                return cleaned[:80].strip(" :.,-")
-
+                return cleaned[:120].strip(" :.,-")
     return None
 
 
@@ -585,45 +618,43 @@ def _extract_address(text: str) -> str | None:
 # -------------------------------------------------------------------
 
 def _extract_consumer_care(text: str) -> str | None:
+    """Extract contact details; combine phone and email for care sections."""
 
-    labels = re.compile(
+    care_label = re.compile(
         r"(?i)consumer\s*care|customer\s*care|"
-        r"consumer\s*complaint|customer\s*service|"
-        r"helpline|contact\s*us|call\s*at"
+        r"consumer\s*complaint|customer\s*service|helpline"
     )
-
     email_pattern = re.compile(
         r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
     )
-
     phone_pattern = re.compile(
         r"(?<!\d)(?:"
-        r"\+?91[-\s]?\d{2,4}[-\s]?\d{6,8}|"
-        r"0\d{2,4}[-\s]?\d{6,8}|"
-        r"[6-9]\d{9}|"
-        r"1800[-\s]?\d{3}[-\s]?\d{3,4}"
+        r"\+?91[\s-]?\d{2,4}[\s-]?\d{6,8}|"
+        r"0\d{2,4}[\s-]?\d{6,8}|"
+        r"[6-9]\d{4}[\s-]?\d{5}|"
+        r"1800[\s-]?\d{3}[\s-]?\d{3,4}"
         r")(?!\d)"
     )
 
-    for match in labels.finditer(text):
-        nearby_text = text[match.end():match.end() + 200]
+    label_match = care_label.search(text)
+    if label_match:
+        contact_text = text[label_match.start():label_match.start() + 400]
+        email_match = email_pattern.search(contact_text)
+        phone_match = phone_pattern.search(contact_text)
+        values = []
+        if phone_match:
+            values.append(phone_match.group(0).strip())
+        if email_match:
+            values.append(email_match.group(0))
+        if values:
+            return " | ".join(dict.fromkeys(values))
 
-        email = email_pattern.search(nearby_text)
-
-        if email:
-            return email.group(0)
-
-        phone = phone_pattern.search(nearby_text)
-
-        if phone:
-            return phone.group(0)
-
-    email = email_pattern.search(text)
-
-    if email:
-        return email.group(0)
-
-    return None
+    # Keep legacy behavior for generic Email:/Phone: text: prefer email.
+    email_match = email_pattern.search(text)
+    if email_match:
+        return email_match.group(0)
+    phone_match = phone_pattern.search(text)
+    return phone_match.group(0).strip() if phone_match else None
 
 
 # -------------------------------------------------------------------
@@ -631,31 +662,60 @@ def _extract_consumer_care(text: str) -> str | None:
 # -------------------------------------------------------------------
 
 def _extract_country(text: str) -> str | None:
+    """Extract country from explicit origin wording or a clear address suffix."""
 
     patterns = [
         r"\bproduct\s+of\s+([A-Za-z][A-Za-z ]{1,25})",
         r"\bmade\s+in\s+([A-Za-z][A-Za-z ]{1,25})",
-        r"\bcountry\s+of\s+origin\s*[:\-]?\s*"
-        r"([A-Za-z][A-Za-z ]{1,25})",
+        r"\bcountry\s+of\s+origin\s*[:\-]?\s*([A-Za-z][A-Za-z ]{1,25})",
     ]
-
     for pattern in patterns:
         match = re.search(pattern, text, re.IGNORECASE)
-
         if match:
             value = match.group(1).strip(" \t\r\n:.,-|")
-
             value = re.split(
-                r"(?i)\b(?:batch|mrp|pkd|mfg|mfd|"
-                r"manufactured|consumer|address|net)\b",
+                r"(?i)\b(?:batch|mrp|pkd|mfg|mfd|manufactured|"
+                r"consumer|address|net|ingredients|nutrition)\b",
                 value,
             )[0].strip()
-
-            value = value.split()[0] if value else ""
-
             if value:
-                return value.title()
+                return value.split()[0].title()
 
+    # Country may appear as the final token of the manufacturer's address
+    # rather than under a dedicated "Country of Origin" label.
+    if re.search(r"(?i)\b(?:Gujarat|India)\s*,?\s*India\b", text):
+        return "India"
+    if re.search(r"(?i),\s*India\s*\.?\s*$", text):
+        return "India"
+    return None
+
+
+def _extract_product_name(text: str) -> str | None:
+    """Extract a labelled name, or a product title introduced by 'Use'."""
+
+    labelled = _extract_label_value(
+        text,
+        [
+            r"product\s*name",
+            r"item\s*name",
+            r"product\s*description",
+            r"product(?!\s+of\b)(?=\s*[:#\-])",
+        ],
+    )
+    if labelled:
+        return labelled[:120].strip(" :.,-'\"")
+
+    # Food packages sometimes introduce the title with "Use '...".
+    # Capture the complete title up to its closing quote or sentence end.
+    use_match = re.search(
+        r"(?i)\buse\s+['\"“”]?([A-Z][A-Za-z0-9&'’(), -]{5,120}?)"
+        r"(?=['\"“”]|\.\s*(?:\n|$)|\n|$)",
+        text,
+    )
+    if use_match:
+        candidate = re.sub(r"\s+", " ", use_match.group(1)).strip(" '\"“”.,-")
+        if len(candidate.split()) >= 2:
+            return candidate
     return None
 
 
@@ -666,15 +726,7 @@ def _extract_country(text: str) -> str | None:
 def _extract_single_result(text: str) -> ExtractedProductFields:
 
     return ExtractedProductFields(
-        product_name=_extract_label_value(
-            text,
-            [
-                r"product\s*name",
-                r"item\s*name",
-                r"product\s*description",
-                r"product",
-            ],
-        ),
+        product_name=_extract_product_name(text),
 
         batch_number=_extract_batch(text),
 

@@ -1,5 +1,6 @@
 
 """Evidence upload and preprocessing workflow: validate, store original, record, preprocess and OCR."""
+
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,10 +9,6 @@ from typing import BinaryIO
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from dataclasses import dataclass
-import re
-
-from app.services.field_extraction_service import extract_product_fields
 from app.config import Settings
 from app.models import (
     ExtractedField,
@@ -23,6 +20,8 @@ from app.models import (
     User,
 )
 from app.services.audit_service import record_event
+from app.services.field_extraction_service import extract_product_fields
+from app.services.groq_extraction_service import extract_fields_with_groq
 from app.services.image_service import (
     InvalidImageContent,
     PreprocessingError,
@@ -44,6 +43,7 @@ from app.utils.files import sanitize_display_filename
 READ_CHUNK_BYTES = 1024 * 1024
 logger = logging.getLogger(__name__)
 
+
 class EvidenceNotFound(Exception):
     pass
 
@@ -63,10 +63,12 @@ def read_limited(fileobj: BinaryIO, max_bytes: int) -> bytes:
 
     while True:
         chunk = fileobj.read(READ_CHUNK_BYTES)
+
         if not chunk:
             break
 
         total += len(chunk)
+
         if total > max_bytes:
             raise FileTooLarge()
 
@@ -93,7 +95,10 @@ def get_evidence(
     return evidence
 
 
-def list_evidence(db: Session, inspection: Inspection) -> list[ImageEvidence]:
+def list_evidence(
+    db: Session,
+    inspection: Inspection,
+) -> list[ImageEvidence]:
     return list(
         db.scalars(
             select(ImageEvidence)
@@ -103,7 +108,10 @@ def list_evidence(db: Session, inspection: Inspection) -> list[ImageEvidence]:
     )
 
 
-def original_path(settings: Settings, evidence: ImageEvidence) -> Path:
+def original_path(
+    settings: Settings,
+    evidence: ImageEvidence,
+) -> Path:
     return safe_join(settings.originals_dir, evidence.stored_filename)
 
 
@@ -131,8 +139,7 @@ def run_ocr(
     user: User,
     image_path: Path,
 ) -> None:
-    print("DEBUG TEST: run_ocr started", flush=True)
-    """Extract text from the processed image and save its OCR result."""
+    """Extract OCR text, enrich fields with Groq, and save results."""
 
     evidence.ocr_status = OCRStatus.PENDING
     evidence.ocr_error = None
@@ -144,15 +151,18 @@ def run_ocr(
         action="evidence.ocr_started",
         details={"evidence_id": evidence.id},
     )
+
     db.commit()
 
     try:
         result = extract_text(image_path, settings)
+
     except OCRProcessingError:
         logger.exception(
-        "OCR failed for evidence %s",
-        evidence.id,
-    )
+            "OCR failed for evidence %s",
+            evidence.id,
+        )
+
         evidence.ocr_status = OCRStatus.FAILED
         evidence.ocr_error = "OCR processing failed"
 
@@ -166,9 +176,11 @@ def run_ocr(
                 "error": evidence.ocr_error,
             },
         )
+
         db.commit()
         return
 
+    # Save complete OCR text.
     extracted_field = db.scalar(
         select(ExtractedField).where(
             ExtractedField.evidence_id == evidence.id,
@@ -187,37 +199,74 @@ def run_ocr(
     extracted_field.extracted_value = result.text
     extracted_field.source_text = result.text
     extracted_field.confidence = result.confidence
+
+    # STEP 1: Existing rule-based extraction.
+    # PaddleOCR candidates are used when available.
     product_fields = extract_product_fields(
-    list(result.candidate_results)
-    if result.candidate_results
-    else result.text
-)
-    print("\n--- FIELD EXTRACTION DEBUG ---", flush=True)
-
-    for index, candidate in enumerate(result.candidate_results):
-        print(f"\nCANDIDATE {index + 1}:", flush=True)
-        print(candidate.text, flush=True)
-        print("CONFIDENCE:", candidate.confidence, flush=True)
-
-    print("\nFINAL EXTRACTED FIELDS:", flush=True)
-    print(product_fields, flush=True)
-
-    print("DEBUG TEST: evidence_service reached field extraction", flush=True)
+        list(result.candidate_results)
+        if result.candidate_results
+        else result.text
+    )
 
     structured_fields = {
-    "product_name": product_fields.product_name,
-    "batch_number": product_fields.batch_number,
-    "manufacturing_date": product_fields.manufacturing_date,
-    "expiry_date": product_fields.expiry_date,
-    "manufacturer": product_fields.manufacturer,
-    "address": product_fields.address,
-    "net_quantity": product_fields.net_quantity,
-    "mrp": product_fields.mrp,
-    "consumer_care": product_fields.consumer_care,
-    "country_of_origin": product_fields.country_of_origin,
-}
+        "product_name": product_fields.product_name,
+        "batch_number": product_fields.batch_number,
+        "manufacturing_date": product_fields.manufacturing_date,
+        "expiry_date": product_fields.expiry_date,
+        "manufacturer": product_fields.manufacturer,
+        "address": product_fields.address,
+        "net_quantity": product_fields.net_quantity,
+        "mrp": product_fields.mrp,
+        "consumer_care": product_fields.consumer_care,
+        "country_of_origin": product_fields.country_of_origin,
+    }
 
+    field_confidences = dict(product_fields.field_confidences)
+
+    # STEP 2: Groq extraction.
+    # Groq is used to fill fields missed by rule-based extraction.
+    try:
+        groq_fields = extract_fields_with_groq(result.text)
+
+        if groq_fields:
+            for field_name, groq_value in groq_fields.items():
+
+                if field_name not in structured_fields:
+                    continue
+
+                # Do not overwrite an existing rule-based value.
+                if not structured_fields[field_name] and groq_value:
+                    structured_fields[field_name] = groq_value
+
+                    # This is OCR confidence, not calibrated LLM confidence.
+                    field_confidences[field_name] = None
+
+        logger.info(
+            "Groq extraction completed for evidence %s",
+            evidence.id,
+        )
+
+    except Exception:
+        # Rule-based extraction remains available if Groq fails.
+        logger.exception(
+            "Groq extraction failed for evidence %s; "
+            "keeping rule-based results",
+            evidence.id,
+        )
+
+    logger.info(
+        "Structured fields populated for evidence %s: %s",
+        evidence.id,
+        [
+            name
+            for name, value in structured_fields.items()
+            if value
+        ],
+    )
+
+    # STEP 3: Save structured fields.
     for field_name, field_value in structured_fields.items():
+
         field_record = db.scalar(
             select(ExtractedField).where(
                 ExtractedField.evidence_id == evidence.id,
@@ -233,13 +282,13 @@ def run_ocr(
             )
             db.add(field_record)
 
-        # Preserve manually corrected values.
+        # Never overwrite manually corrected values.
         if field_record.manually_corrected:
             continue
 
         field_record.extracted_value = field_value
         field_record.source_text = result.text
-        field_record.confidence = product_fields.field_confidences.get(field_name)
+        field_record.confidence = field_confidences.get(field_name)
 
     evidence.ocr_status = OCRStatus.COMPLETED
     evidence.ocr_error = None
@@ -269,8 +318,10 @@ def upload_evidence(
     content_type: str | None,
     fileobj: BinaryIO,
 ) -> ImageEvidence:
+
     def reject(reason: str, error: Exception):
-        # Audit details carry only a reason code.
+        """Record rejected uploads without storing file contents."""
+
         record_event(
             db,
             user_id=user.id,
@@ -278,6 +329,7 @@ def upload_evidence(
             action="evidence.upload_rejected",
             details={"reason": reason},
         )
+
         db.commit()
         raise error
 
@@ -298,11 +350,16 @@ def upload_evidence(
             content_type,
             settings.allowed_image_formats,
         )
+
     except UnsupportedImageType as exc:
         reject("unsupported_type", exc)
 
     try:
-        data = read_limited(fileobj, settings.max_upload_size_bytes)
+        data = read_limited(
+            fileobj,
+            settings.max_upload_size_bytes,
+        )
+
     except FileTooLarge as exc:
         reject("too_large", exc)
 
@@ -313,6 +370,7 @@ def upload_evidence(
             max_pixels=settings.max_image_pixels,
             expected_format=declared_format,
         )
+
     except InvalidImageContent as exc:
         reject("invalid_content", exc)
 
@@ -362,9 +420,10 @@ def upload_evidence(
 
     except Exception:
         logger.exception(
-            "Unexpected processing error for evidence %s",
+            "Unexpected upload error for evidence %s",
             evidence.id,
         )
+
         db.rollback()
         delete_quietly(stored_path)
         raise
@@ -376,11 +435,13 @@ def upload_evidence(
             evidence=evidence,
             user=user,
         )
-    except Exception:
+
+    except Exception as exc:
         logger.exception(
-        "Unexpected preprocessing failure for evidence %s",
-        evidence.id,
-    )
+            "Unexpected preprocessing failure for evidence %s",
+            evidence.id,
+        )
+
         db.rollback()
 
         evidence = db.get(ImageEvidence, evidence.id)
@@ -388,10 +449,14 @@ def upload_evidence(
         if evidence is not None:
             evidence.preprocessing_status = PreprocessingStatus.FAILED
             evidence.preprocessing_error = (
-    f"Unexpected error ({type(exc).__name__}): {exc}"
-)[:300]
+                f"Unexpected error ({type(exc).__name__}): {exc}"
+            )[:300]
+
             evidence.ocr_status = OCRStatus.FAILED
-            evidence.ocr_error = "OCR unavailable because image processing failed"
+            evidence.ocr_error = (
+                "OCR unavailable because image processing failed"
+            )
+
             db.commit()
 
     return evidence
@@ -407,7 +472,10 @@ def run_preprocessing(
     """Rebuild the processed copy and run OCR without modifying the original."""
 
     old_processed = (
-        safe_join(settings.processed_dir, evidence.processed_stored_filename)
+        safe_join(
+            settings.processed_dir,
+            evidence.processed_stored_filename,
+        )
         if evidence.processed_stored_filename
         else None
     )
@@ -416,9 +484,14 @@ def run_preprocessing(
 
     try:
         data = original_path(settings, evidence).read_bytes()
-        result = preprocess_image(data, settings.preprocessing)
+
+        result = preprocess_image(
+            data,
+            settings.preprocessing,
+        )
 
         new_name = new_stored_filename("png")
+
         new_path = write_new_file(
             settings.processed_dir,
             new_name,
@@ -430,6 +503,7 @@ def run_preprocessing(
             "Image preprocessing failed for evidence %s",
             evidence.id,
         )
+
         error = str(exc)
 
     except (OSError, StorageError):
@@ -437,7 +511,11 @@ def run_preprocessing(
             "Image file operation failed for evidence %s",
             evidence.id,
         )
-        error = "Preprocessing failed (could not read or write image files)"
+
+        error = (
+            "Preprocessing failed "
+            "(could not read or write image files)"
+        )
 
     else:
         evidence.preprocessing_status = PreprocessingStatus.COMPLETED
@@ -477,6 +555,7 @@ def run_preprocessing(
 
         return evidence
 
+    # Preprocessing failed.
     evidence.preprocessing_status = PreprocessingStatus.FAILED
     evidence.preprocessing_error = error[:300]
     evidence.preprocessing_report = None
@@ -486,7 +565,9 @@ def run_preprocessing(
     evidence.processed_at = None
 
     evidence.ocr_status = OCRStatus.FAILED
-    evidence.ocr_error = "OCR unavailable because preprocessing failed"
+    evidence.ocr_error = (
+        "OCR unavailable because preprocessing failed"
+    )
 
     record_event(
         db,
