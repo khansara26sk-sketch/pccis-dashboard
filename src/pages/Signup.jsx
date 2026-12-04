@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ShieldCheck, Mail, Lock, User, ArrowRight, AlertCircle, Loader2, ArrowLeft } from 'lucide-react';
-import GoogleAuthButton from '../components/auth/GoogleAuthButton';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { getApiErrorMessage } from '../services/apiError';
+import { getSignupPasswordError } from '../utils/authValidation';
+import { getDashboardPathForRole } from '../utils/dashboardNavigation';
 
 export default function Signup() {
   const navigate = useNavigate();
@@ -27,28 +29,24 @@ export default function Signup() {
       setError('Passwords do not match.');
       return;
     }
-    if (password.length < 6) {
-      setError('Password must contain at least 6 characters.');
+    const passwordError = getSignupPasswordError(password);
+    if (passwordError) {
+      setError(passwordError);
       return;
     }
 
     setIsLoading(true);
     setError(null);
     try {
-      await signup(name, email, password);
+      const authResponse = await signup(name, email, password);
       addToast({
         title: 'Account Created',
-        message: 'Your inspector account has been registered.',
+        message: 'Your Inspector account has been registered.',
         type: 'success',
       });
-      navigate('/dashboard', { replace: true });
+      navigate(getDashboardPathForRole(authResponse.user.role), { replace: true });
     } catch (err) {
-      const isConnectionIssue = err.isNetworkError || err.status === 404;
-      setError(
-        isConnectionIssue
-          ? 'FastAPI backend is offline or /api/auth/register is unreachable at http://127.0.0.1:8000.'
-          : err.message || 'Registration failed.'
-      );
+      setError(getApiErrorMessage(err, 'create your account'));
     } finally {
       setIsLoading(false);
     }
@@ -87,7 +85,7 @@ export default function Signup() {
           Inspector Account Registration
         </h2>
         <p className="mt-1 text-center text-xs text-[#647067] dark:text-[#A3B3A6]">
-          Register credentials for authorized packaging compliance audits.
+          Public registration creates an Inspector account. Admin and Senior Officer accounts are provisioned by an Admin.
         </p>
       </div>
 
@@ -105,13 +103,14 @@ export default function Signup() {
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-[#17211B] dark:text-[#F0FDF4] mb-1.5">
-                Full Name & Title
+                Full Name
               </label>
               <div className="relative">
                 <User className="w-4 h-4 text-[#647067] dark:text-[#A3B3A6] absolute left-3 top-2.5 pointer-events-none" />
                 <input
                   type="text"
                   required
+                  autoComplete="name"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Officer A. Sharma"
@@ -122,13 +121,14 @@ export default function Signup() {
 
             <div>
               <label className="block text-xs font-semibold text-[#17211B] dark:text-[#F0FDF4] mb-1.5">
-                Inspector Email
+                Email
               </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-[#647067] dark:text-[#A3B3A6] absolute left-3 top-2.5 pointer-events-none" />
                 <input
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="officer@legalmetrology.gov.in"
@@ -146,12 +146,17 @@ export default function Signup() {
                 <input
                   type="password"
                   required
+                  autoComplete="new-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="At least 6 characters"
+                  maxLength={256}
+                  placeholder="At least 8 characters"
                   className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-[#E5EDE6] dark:border-[#29382D] bg-[#F7FAF7] dark:bg-[#141D17] text-[#17211B] dark:text-[#F0FDF4] focus:outline-none focus:border-[#15803D] dark:focus:border-[#4ADE80] transition-colors"
                 />
               </div>
+              <p className="mt-1 text-[11px] text-[#647067] dark:text-[#A3B3A6]">
+                Use 8–128 characters with at least one letter and one number.
+              </p>
             </div>
 
             <div>
@@ -163,6 +168,7 @@ export default function Signup() {
                 <input
                   type="password"
                   required
+                  autoComplete="new-password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Re-enter password"
@@ -187,24 +193,9 @@ export default function Signup() {
             </button>
           </form>
 
-          {/* Divider */}
-          <div className="relative flex items-center justify-center">
-            <div className="border-t border-[#E5EDE6] dark:border-[#29382D] w-full" />
-            <span className="bg-white dark:bg-[#19241C] px-3 text-[10px] font-semibold uppercase tracking-wider text-[#647067] dark:text-[#A3B3A6] shrink-0">
-              OR CONTINUE WITH
-            </span>
-            <div className="border-t border-[#E5EDE6] dark:border-[#29382D] w-full" />
-          </div>
-
-          {/* Google OAuth Button */}
-          <GoogleAuthButton
-            onSuccessRedirect={() => navigate('/dashboard', { replace: true })}
-            onError={(msg) => setError(msg)}
-          />
-
           {/* Switch to Login */}
           <p className="text-center text-xs text-[#647067] dark:text-[#A3B3A6] pt-1">
-            Already have an inspector profile?{' '}
+            Already have an account?{' '}
             <Link
               to="/login"
               className="font-semibold text-[#15803D] dark:text-[#4ADE80] hover:underline"

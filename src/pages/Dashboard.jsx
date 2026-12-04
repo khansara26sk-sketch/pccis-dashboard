@@ -9,7 +9,6 @@ import {
   Search,
   Eye,
   ArrowRight,
-  TrendingUp,
   AlertCircle,
   RefreshCw,
   PlusCircle,
@@ -20,7 +19,6 @@ import StatusBadge from '../components/common/StatusBadge';
 import DataTable from '../components/common/DataTable';
 import ActivityLineChart from '../components/charts/ActivityLineChart';
 import ComplianceDonutChart from '../components/charts/ComplianceDonutChart';
-import CategoryBarChart from '../components/charts/CategoryBarChart';
 import InspectionDetailDrawer from '../components/dashboard/InspectionDetailDrawer';
 import {
   fetchDashboardMetrics,
@@ -28,9 +26,17 @@ import {
 } from '../services/dashboardService';
 import { fetchInspectionsList } from '../services/inspectionService';
 import { formatDate } from '../utils/formatters';
+import { useAuth } from '../context/AuthContext';
 
 export default function Dashboard() {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const canCreateInspection = ['Admin', 'Inspector'].includes(user?.role);
+  const dashboardTitle = {
+    Admin: 'Admin Dashboard',
+    'Senior Officer': 'Senior Officer Dashboard',
+    Inspector: 'Inspector Dashboard',
+  }[user?.role] || 'Dashboard';
 
   const [metrics, setMetrics] = useState(null);
   const [recentInspections, setRecentInspections] = useState([]);
@@ -48,7 +54,7 @@ export default function Dashboard() {
       const [metricRes, inspectRes, reportsRes] = await Promise.all([
   fetchDashboardMetrics(),
   fetchInspectionsList({ limit: 5 }),
-  fetchReportsData({ range: 'Last 30 Days', category: 'All' })
+  fetchReportsData({ range: 'Last 30 Days' })
 ]);
 
 const reportData = reportsRes.data || {};
@@ -57,7 +63,6 @@ setMetrics({
   ...(metricRes.data || {}),
   activityHistory: reportData.trends || [],
   complianceStatusBreakdown: reportData.statusBreakdown || [],
-  categoryViolationBreakdown: reportData.categories || []
 });
 
 setRecentInspections(inspectRes.data?.items || inspectRes.data || []);
@@ -180,7 +185,6 @@ setRecentInspections(inspectRes.data?.items || inspectRes.data || []);
   const todayCount = metrics?.inspectionsToday || 0;
   const issuesCount = metrics?.potentialIssues || 0;
   const pendingCount = metrics?.pendingReviews || 0;
-  const passRate = metrics?.complianceRate ? `${metrics.complianceRate}% Pass Rate` : null;
 
   return (
     <div className="space-y-6">
@@ -194,21 +198,25 @@ setRecentInspections(inspectRes.data?.items || inspectRes.data || []);
             </span>
           </div>
           <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-[#17211B] dark:text-[#F0FDF4] font-['Plus_Jakarta_Sans'] mt-1">
-            Good Morning, Inspector
+            {dashboardTitle}
           </h2>
           <p className="text-xs sm:text-sm text-[#647067] dark:text-[#A3B3A6] mt-1">
-            Here's your compliance inspection overview and mandatory declaration audits.
+            {user?.role === 'Senior Officer'
+              ? 'Review submitted inspections and monitor compliance outcomes.'
+              : 'View compliance inspections and mandatory declaration audits.'}
           </p>
         </div>
 
-        <button
-          onClick={() => navigate('/new-inspection')}
-          className="flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-[#15803D] hover:bg-[#166534] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-[#101713] font-semibold text-xs sm:text-sm shadow-md shadow-[#15803D]/20 hover:shadow-lg transition-all transform active:scale-98 shrink-0"
-        >
-          <ScanLine className="w-4 h-4" />
-          <span>New Inspection</span>
-          <ArrowRight className="w-4 h-4" />
-        </button>
+        {canCreateInspection && (
+          <button
+            onClick={() => navigate('/new-inspection')}
+            className="flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-[#15803D] hover:bg-[#166534] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-[#101713] font-semibold text-xs sm:text-sm shadow-md shadow-[#15803D]/20 hover:shadow-lg transition-all transform active:scale-98 shrink-0"
+          >
+            <ScanLine className="w-4 h-4" />
+            <span>New Inspection</span>
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
       {/* Backend API Connection Alert if offline */}
@@ -277,18 +285,12 @@ setRecentInspections(inspectRes.data?.items || inspectRes.data || []);
           <div className="flex items-center justify-between pb-3 mb-2 border-b border-[#E5EDE6] dark:border-[#29382D]">
             <div>
               <h3 className="text-sm font-semibold text-[#17211B] dark:text-[#F0FDF4] font-['Plus_Jakarta_Sans']">
-                Inspection Activity & Compliance Trends
+                Screening Activity
               </h3>
               <p className="text-xs text-[#647067] dark:text-[#A3B3A6] mt-0.5">
-                Daily volume of audited packages vs detected infractions from database
+                Daily screening volume and potential issue flags
               </p>
             </div>
-            {passRate && (
-              <div className="flex items-center gap-1.5 text-xs text-[#15803D] dark:text-[#4ADE80] font-semibold bg-[#DCFCE7] dark:bg-[#173D26] px-2.5 py-1 rounded-full border border-[#E5EDE6] dark:border-[#29382D]">
-                <TrendingUp className="w-3.5 h-3.5" />
-                <span>{passRate}</span>
-              </div>
-            )}
           </div>
           {metrics?.activityHistory && metrics.activityHistory.length > 0 ? (
             <ActivityLineChart data={metrics.activityHistory} />
@@ -305,10 +307,10 @@ setRecentInspections(inspectRes.data?.items || inspectRes.data || []);
         <div className="bg-white dark:bg-[#19241C] rounded-2xl p-5 border border-[#E5EDE6] dark:border-[#29382D] shadow-[0_2px_8px_rgba(21,128,61,0.03)] flex flex-col justify-between">
           <div className="pb-3 mb-2 border-b border-[#E5EDE6] dark:border-[#29382D]">
             <h3 className="text-sm font-semibold text-[#17211B] dark:text-[#F0FDF4] font-['Plus_Jakarta_Sans']">
-              Compliance Status Distribution
+              Screening Outcome Distribution
             </h3>
             <p className="text-xs text-[#647067] dark:text-[#A3B3A6] mt-0.5">
-              Breakdown across verified commodity labels
+              Saved screening outcomes; human review is required
             </p>
           </div>
           {metrics?.complianceStatusBreakdown && metrics.complianceStatusBreakdown.length > 0 ? (
@@ -321,32 +323,6 @@ setRecentInspections(inspectRes.data?.items || inspectRes.data || []);
             </div>
           )}
         </div>
-      </div>
-
-      {/* Category Violations Bar Chart */}
-      <div className="bg-white dark:bg-[#19241C] rounded-2xl p-5 border border-[#E5EDE6] dark:border-[#29382D] shadow-[0_2px_8px_rgba(21,128,61,0.03)]">
-        <div className="flex items-center justify-between pb-3 mb-2 border-b border-[#E5EDE6] dark:border-[#29382D]">
-          <div>
-            <h3 className="text-sm font-semibold text-[#17211B] dark:text-[#F0FDF4] font-['Plus_Jakarta_Sans']">
-              Category Inspection & Infraction Audit
-            </h3>
-            <p className="text-xs text-[#647067] dark:text-[#A3B3A6] mt-0.5">
-              Comparison of inspected units and potential issues across market commodity categories
-            </p>
-          </div>
-          <span className="text-xs font-medium text-[#647067] dark:text-[#A3B3A6]">
-            Legal Metrology Act, 2009 Standards
-          </span>
-        </div>
-        {metrics?.categoryViolationBreakdown && metrics.categoryViolationBreakdown.length > 0 ? (
-          <CategoryBarChart data={metrics.categoryViolationBreakdown} />
-        ) : (
-          <div className="h-44 flex flex-col items-center justify-center text-center p-6 text-[#647067] dark:text-[#A3B3A6]">
-            <PackageSearch className="w-7 h-7 mb-2 stroke-[1.5] text-[#15803D] dark:text-[#4ADE80]" />
-            <p className="text-xs font-semibold text-[#17211B] dark:text-[#F0FDF4]">No category data yet</p>
-            <p className="text-[11px] mt-0.5">Category-wise metrics will display as commodities are cataloged.</p>
-          </div>
-        )}
       </div>
 
       {/* Recent Inspections Table */}

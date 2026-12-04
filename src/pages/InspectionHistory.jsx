@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Search,
@@ -19,11 +19,11 @@ import InspectionDetailDrawer from '../components/dashboard/InspectionDetailDraw
 
 import {
   fetchInspectionsList,
-  fetchInspectionById
+  fetchInspectionById,
+  exportInspectionsList,
 } from '../services/inspectionService';
 
 import { formatDate } from '../utils/formatters';
-import { exportToCSV } from '../utils/exportUtils';
 
 export default function InspectionHistory() {
   const navigate = useNavigate();
@@ -32,6 +32,9 @@ export default function InspectionHistory() {
   const [inspections, setInspections] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [connectionError, setConnectionError] = useState(null);
+  const [totalItems, setTotalItems] = useState(0);
+  const [isExporting, setIsExporting] = useState(false);
+  const requestId = useRef(0);
 
   // Detail drawer
   const [selectedInspection, setSelectedInspection] = useState(null);
@@ -44,17 +47,18 @@ export default function InspectionHistory() {
 
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
-  const itemsPerPage = 8;
+  const itemsPerPage = 20;
 
   // Load inspection records from FastAPI
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (page = currentPage) => {
+    const activeRequestId = ++requestId.current;
     setIsLoading(true);
     setConnectionError(null);
 
     try {
       const params = {
-        skip: 0,
-        limit: 100
+        skip: (page - 1) * itemsPerPage,
+        limit: itemsPerPage,
       };
 
       if (search.trim()) {
@@ -65,14 +69,20 @@ export default function InspectionHistory() {
         params.status = statusFilter;
       }
 
-      const response = await fetchInspectionsList(params);
+      if (dateFilter) {
+        params.inspection_date = dateFilter;
+      }
 
+      const response = await fetchInspectionsList(params);
       const records = Array.isArray(response.data)
         ? response.data
         : [];
 
+      if (activeRequestId !== requestId.current) return;
       setInspections(records);
+      setTotalItems(response.totalCount);
     } catch (err) {
+      if (activeRequestId !== requestId.current) return;
       console.error('Failed to load inspection history:', err);
 
       setConnectionError(
@@ -83,9 +93,11 @@ export default function InspectionHistory() {
 
       setInspections([]);
     } finally {
-      setIsLoading(false);
+      if (activeRequestId === requestId.current) {
+        setIsLoading(false);
+      }
     }
-  }, [search, statusFilter]);
+  }, [currentPage, search, statusFilter, dateFilter]);
 
   // Reload when search or status changes
   useEffect(() => {
@@ -96,22 +108,7 @@ export default function InspectionHistory() {
     return () => clearTimeout(timer);
   }, [loadData]);
 
-  // Apply date filter locally
-  const filtered = inspections.filter((item) => {
-    const matchesDate =
-      !dateFilter ||
-      item.inspection_date?.startsWith(dateFilter);
-
-    return matchesDate;
-  });
-
-  // Client-side pagination
-  const totalPages = Math.ceil(filtered.length / itemsPerPage) || 1;
-
-  const paginatedData = filtered.slice(
-    (currentPage - 1) * itemsPerPage,
-    currentPage * itemsPerPage
-  );
+  const totalPages = Math.max(1, Math.ceil(totalItems / itemsPerPage));
 
   // Open inspection details and fetch latest record
   const handleRowClick = async (item) => {
@@ -129,26 +126,34 @@ export default function InspectionHistory() {
     }
   };
 
-  // Export filtered records to CSV
-  const handleExportAll = () => {
-    if (filtered.length === 0) return;
+  const handleExportAll = async () => {
+    if (totalItems === 0 || isExporting) return;
+    setIsExporting(true);
+    setConnectionError(null);
+    const params = {};
+    if (search.trim()) params.search = search.trim();
+    if (statusFilter !== 'All') params.status = statusFilter;
+    if (dateFilter) params.inspection_date = dateFilter;
 
-    const rows = filtered.map((item) => ({
-      InspectionID: item.inspection_number,
-      ProductName: item.product_name || 'Unnamed product',
-      InspectorID: item.inspector_id,
-      InspectionDate: item.inspection_date,
-      InspectionStatus: item.status,
-      ReviewStatus: item.review_status || 'not_reviewed',
-      OverallResult: item.overall_result || 'Not evaluated'
-    }));
-
-    exportToCSV(
-      rows,
-      `PCCIS-Inspection-History-${new Date()
+    try {
+      const response = await exportInspectionsList(params);
+      const url = URL.createObjectURL(response.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `PCCIS-Inspection-History-${new Date()
         .toISOString()
-        .slice(0, 10)}.csv`
-    );
+        .slice(0, 10)}.csv`;
+      link.style.visibility = 'hidden';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Failed to export inspection history:', err);
+      setConnectionError(err.message || 'Failed to export inspection records.');
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   // Reset all filters
@@ -253,7 +258,7 @@ export default function InspectionHistory() {
 
   // Show initial empty state only when there are no records
   const showInitialEmptyState =
-    inspections.length === 0 &&
+    totalItems === 0 &&
     !isLoading &&
     !connectionError &&
     !search &&
@@ -293,13 +298,14 @@ export default function InspectionHistory() {
             />
           </button>
 
-          {filtered.length > 0 && (
+          {totalItems > 0 && (
             <button
               onClick={handleExportAll}
-              className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#166534] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-[#101713] font-semibold text-xs shadow-xs transition-colors shrink-0"
+              disabled={isExporting}
+              className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#166534] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-[#101713] font-semibold text-xs shadow-xs transition-colors shrink-0 disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export CSV</span>
+              <span>{isExporting ? 'Exporting...' : 'Export CSV'}</span>
             </button>
           )}
 
@@ -459,11 +465,11 @@ export default function InspectionHistory() {
 
         <DataTable
           columns={columns}
-          data={paginatedData}
+          data={inspections}
           onRowClick={handleRowClick}
           currentPage={currentPage}
           totalPages={totalPages}
-          totalItems={filtered.length}
+          totalItems={totalItems}
           onPageChange={setCurrentPage}
           isLoading={isLoading}
           emptyMessage="No inspection records match the selected filters."

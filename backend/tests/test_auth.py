@@ -59,12 +59,14 @@ def test_register_duplicate_email_rejected_case_insensitively(client):
     assert response.status_code == 409
 
 
-def test_register_cannot_assign_admin_role(client, db):
-    response = register(client, role="Admin")
-    assert response.status_code == 201
-    assert response.json()["user"]["role"] == "Inspector"
-    user = db.scalar(select(User).where(User.email == "asha@example.com"))
-    assert user.role == UserRole.INSPECTOR
+def test_register_cannot_assign_privileged_roles(client, db):
+    for index, requested_role in enumerate(("Admin", "Senior Officer")):
+        email = f"asha{index}@example.com"
+        response = register(client, email=email, role=requested_role)
+        assert response.status_code == 201
+        assert response.json()["user"]["role"] == "Inspector"
+        user = db.scalar(select(User).where(User.email == email))
+        assert user.role == UserRole.INSPECTOR
 
 
 def test_register_rejects_weak_password_and_mismatch_and_bad_email(client):
@@ -99,6 +101,20 @@ def test_login_success(client, create_user):
     )
     assert response.status_code == 200
     assert response.json()["access_token"]
+
+
+def test_login_returns_the_provisioned_role_for_each_account_type(client, create_user):
+    for role, email in (
+        (UserRole.ADMIN, "admin@example.com"),
+        (UserRole.SENIOR_OFFICER, "officer@example.com"),
+        (UserRole.INSPECTOR, "inspector@example.com"),
+    ):
+        create_user(email=email, role=role)
+        response = client.post(
+            "/api/auth/login", json={"email": email, "password": "Str0ngPass!"}
+        )
+        assert response.status_code == 200
+        assert response.json()["user"]["role"] == role.value
 
 
 def test_login_email_is_case_insensitive(client, create_user):

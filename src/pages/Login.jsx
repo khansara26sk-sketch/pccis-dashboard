@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
-import { ShieldCheck, Mail, Lock, ArrowRight, AlertCircle, Loader2, ArrowLeft } from 'lucide-react';
-import GoogleAuthButton from '../components/auth/GoogleAuthButton';
+import { ShieldCheck, Mail, Lock, Eye, EyeOff, ArrowRight, AlertCircle, Loader2, ArrowLeft } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { getApiErrorMessage } from '../services/apiError';
+import { getDashboardPathForRole } from '../utils/dashboardNavigation';
 
 export default function Login() {
   const navigate = useNavigate();
@@ -13,14 +14,14 @@ export default function Login() {
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(null);
 
-  // If redirected from a specific protected route, retain it; otherwise redirect to /dashboard
-  const redirectPath =
+  const requestedPath =
     location.state?.from?.pathname && location.state.from.pathname !== '/'
       ? location.state.from.pathname
-      : '/dashboard';
+      : null;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -32,20 +33,18 @@ export default function Login() {
     setIsLoading(true);
     setError(null);
     try {
-      await login(email, password);
+      const authResponse = await login(email, password);
       addToast({
-        title: 'Inspector Signed In',
+        title: 'Signed In',
         message: 'Welcome back to the PCCIS compliance portal.',
         type: 'success',
       });
-      navigate(redirectPath, { replace: true });
-    } catch (err) {
-      const isConnectionIssue = err.isNetworkError || err.status === 404;
-      setError(
-        isConnectionIssue
-          ? 'FastAPI backend is offline or /api/auth/login is unreachable at http://127.0.0.1:8000.'
-          : err.message || 'Invalid email or password.'
+      navigate(
+        requestedPath || getDashboardPathForRole(authResponse.user.role),
+        { replace: true }
       );
+    } catch (err) {
+      setError(getApiErrorMessage(err, 'sign in'));
     } finally {
       setIsLoading(false);
     }
@@ -81,7 +80,7 @@ export default function Login() {
         </Link>
 
         <h2 className="mt-6 text-center text-xl font-bold tracking-tight text-[#17211B] dark:text-[#F0FDF4] font-['Plus_Jakarta_Sans']">
-          Inspector Sign In
+          Sign In
         </h2>
         <p className="mt-1 text-center text-xs text-[#647067] dark:text-[#A3B3A6]">
           Enter your authorized credentials to access statutory inspection records.
@@ -102,13 +101,14 @@ export default function Login() {
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
               <label className="block text-xs font-semibold text-[#17211B] dark:text-[#F0FDF4] mb-1.5">
-                Inspector Email
+                Email
               </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-[#647067] dark:text-[#A3B3A6] absolute left-3 top-2.5 pointer-events-none" />
                 <input
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="officer@legalmetrology.gov.in"
@@ -122,27 +122,32 @@ export default function Login() {
                 <label className="block text-xs font-semibold text-[#17211B] dark:text-[#F0FDF4]">
                   Password
                 </label>
-                <a
-                  href="#reset"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    alert('Please contact your Directorate Administrator to reset authorized inspector credentials.');
-                  }}
-                  className="text-[11px] font-medium text-[#15803D] dark:text-[#4ADE80] hover:underline"
-                >
-                  Forgot password?
-                </a>
+                <span className="text-[11px] text-[#647067] dark:text-[#A3B3A6]">
+                  Contact your Directorate Administrator; self-service reset is unavailable.
+                </span>
               </div>
               <div className="relative">
                 <Lock className="w-4 h-4 text-[#647067] dark:text-[#A3B3A6] absolute left-3 top-2.5 pointer-events-none" />
                 <input
-                  type="password"
+                  type={showPassword ? 'text' : 'password'}
                   required
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••••••"
-                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-[#E5EDE6] dark:border-[#29382D] bg-[#F7FAF7] dark:bg-[#141D17] text-[#17211B] dark:text-[#F0FDF4] focus:outline-none focus:border-[#15803D] dark:focus:border-[#4ADE80] transition-colors"
+                  placeholder="Enter your password"
+                  className="w-full pl-9 pr-10 py-2 text-xs rounded-xl border border-[#E5EDE6] dark:border-[#29382D] bg-[#F7FAF7] dark:bg-[#141D17] text-[#17211B] dark:text-[#F0FDF4] focus:outline-none focus:border-[#15803D] dark:focus:border-[#4ADE80] transition-colors"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((visible) => !visible)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  aria-pressed={showPassword}
+                  className="absolute right-3 top-2 text-[#647067] dark:text-[#A3B3A6]"
+                >
+                  {showPassword
+                    ? <EyeOff className="w-4 h-4" />
+                    : <Eye className="w-4 h-4" />}
+                </button>
               </div>
             </div>
 
@@ -162,24 +167,9 @@ export default function Login() {
             </button>
           </form>
 
-          {/* Divider */}
-          <div className="relative flex items-center justify-center">
-            <div className="border-t border-[#E5EDE6] dark:border-[#29382D] w-full" />
-            <span className="bg-white dark:bg-[#19241C] px-3 text-[10px] font-semibold uppercase tracking-wider text-[#647067] dark:text-[#A3B3A6] shrink-0">
-              OR CONTINUE WITH
-            </span>
-            <div className="border-t border-[#E5EDE6] dark:border-[#29382D] w-full" />
-          </div>
-
-          {/* Google OAuth Button */}
-          <GoogleAuthButton
-            onSuccessRedirect={() => navigate(redirectPath, { replace: true })}
-            onError={(msg) => setError(msg)}
-          />
-
           {/* Switch to Signup */}
           <p className="text-center text-xs text-[#647067] dark:text-[#A3B3A6] pt-1">
-            New inspecting officer?{' '}
+            Need an Inspector account?{' '}
             <Link
               to="/signup"
               className="font-semibold text-[#15803D] dark:text-[#4ADE80] hover:underline"

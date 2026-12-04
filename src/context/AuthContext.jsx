@@ -1,12 +1,15 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import {
   loginWithEmail,
   registerWithEmail,
-  verifyGoogleCredential,
   fetchCurrentUser,
+  recordLogout,
 } from '../services/authService';
+import { normalizeAuthUser } from '../utils/authValidation';
+import { AUTH_SESSION_INVALID_EVENT } from '../services/api';
 
 const AuthContext = createContext();
+const AUTHORIZED_ROLES = ['Admin', 'Senior Officer', 'Inspector'];
 
 export function AuthProvider({ children }) {
   const [token, setToken] = useState(() => localStorage.getItem('pccis_token') || null);
@@ -19,23 +22,51 @@ export function AuthProvider({ children }) {
     }
   });
   const [isLoading, setIsLoading] = useState(true);
+  const [isSessionValidated, setIsSessionValidated] = useState(false);
+
+  const clearAuthSession = useCallback(() => {
+    setToken(null);
+    setUser(null);
+    setIsSessionValidated(false);
+    localStorage.removeItem('pccis_token');
+    localStorage.removeItem('pccis_user');
+  }, []);
+
+  useEffect(() => {
+    window.addEventListener(AUTH_SESSION_INVALID_EVENT, clearAuthSession);
+    return () => {
+      window.removeEventListener(AUTH_SESSION_INVALID_EVENT, clearAuthSession);
+    };
+  }, [clearAuthSession]);
 
   // Validate existing session on mount
   useEffect(() => {
     let isMounted = true;
     async function validateSession() {
       if (!token) {
-        if (isMounted) setIsLoading(false);
+        if (isMounted) {
+          setIsSessionValidated(false);
+          setIsLoading(false);
+        }
         return;
       }
       try {
         const userData = await fetchCurrentUser();
+        if (!userData || !AUTHORIZED_ROLES.includes(userData.role)) {
+          throw new Error('The server returned an invalid authenticated user.');
+        }
         if (isMounted) {
           setUser(userData);
+          setIsSessionValidated(true);
           localStorage.setItem('pccis_user', JSON.stringify(userData));
         }
       } catch (err) {
-        // Token expired or invalid
+        if (err?.status === 401 && isMounted) {
+          clearAuthSession();
+          return;
+        }
+
+        if (isMounted) setIsSessionValidated(false);
         console.warn('Authentication token expired or backend unreachable:', err.message);
       } finally {
         if (isMounted) setIsLoading(false);
@@ -43,20 +74,24 @@ export function AuthProvider({ children }) {
     }
     validateSession();
     return () => { isMounted = false; };
-  }, [token]);
+  }, [token, clearAuthSession]);
 
   const saveAuthSession = (authResponse) => {
-    const receivedToken = authResponse.access_token || authResponse.token;
-    const receivedUser = authResponse.user || {
-      name: authResponse.name || 'Inspector',
-      email: authResponse.email,
-      role: authResponse.role || 'Inspector',
-    };
+    const receivedToken = authResponse?.access_token || authResponse?.token;
+    const receivedUser = normalizeAuthUser(authResponse?.user);
 
-    if (receivedToken) {
-      setToken(receivedToken);
-      localStorage.setItem('pccis_token', receivedToken);
+    if (
+      typeof receivedToken !== 'string' ||
+      !receivedToken ||
+      !receivedUser ||
+      !AUTHORIZED_ROLES.includes(receivedUser.role)
+    ) {
+      throw new Error('The server returned an invalid authentication session.');
     }
+
+    setToken(receivedToken);
+    setIsSessionValidated(true);
+    localStorage.setItem('pccis_token', receivedToken);
     setUser(receivedUser);
     localStorage.setItem('pccis_user', JSON.stringify(receivedUser));
   };
@@ -73,17 +108,18 @@ export function AuthProvider({ children }) {
     return data;
   };
 
-  const loginWithGoogle = async (credential) => {
-    const data = await verifyGoogleCredential(credential);
-    saveAuthSession(data);
-    return data;
-  };
+  const logout = async () => {
+    const tokenToAudit =
+      token || localStorage.getItem('pccis_token');
+    clearAuthSession();
 
-  const logout = () => {
-    setToken(null);
-    setUser(null);
-    localStorage.removeItem('pccis_token');
-    localStorage.removeItem('pccis_user');
+    try {
+      await recordLogout(tokenToAudit);
+      return { serverLogoutSucceeded: true };
+    } catch (err) {
+      console.warn('Server logout audit failed; local session was cleared:', err.message);
+      return { serverLogoutSucceeded: false };
+    }
   };
 
   return (
@@ -91,11 +127,11 @@ export function AuthProvider({ children }) {
       value={{
         token,
         user,
-        isAuthenticated: !!token,
+        isAuthenticated: !!token && isSessionValidated,
         isLoading,
+        isSessionValidated,
         login,
         signup,
-        loginWithGoogle,
         logout,
       }}
     >

@@ -16,9 +16,13 @@ import {
 import { useTheme } from '../../context/ThemeContext';
 import { useAuth } from '../../context/AuthContext';
 import { checkBackendHealth } from '../../services/inspectionService';
+import { useToast } from '../../context/ToastContext';
 
 const pageMeta = {
   '/dashboard': { title: 'Overview Dashboard', section: 'System' },
+  '/admin/dashboard': { title: 'Admin Dashboard', section: 'Administration' },
+  '/senior-officer/dashboard': { title: 'Senior Officer Dashboard', section: 'Review' },
+  '/inspector/dashboard': { title: 'Inspector Dashboard', section: 'Inspections' },
   '/new-inspection': { title: 'New Package Inspection', section: 'Compliance Audit' },
   '/inspection/new': { title: 'New Package Inspection', section: 'Compliance Audit' },
   '/ocr-results': { title: 'OCR Results', section: 'OCR Analysis' },
@@ -33,6 +37,7 @@ const pageMeta = {
 export default function Navbar({ onMobileMenuClick, isCollapsed }) {
   const { theme, toggleTheme, isDark } = useTheme();
   const { user, logout } = useAuth();
+  const { addToast } = useToast();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -62,9 +67,16 @@ export default function Navbar({ onMobileMenuClick, isCollapsed }) {
     }
   };
 
-  const handleSignOut = () => {
+  const handleSignOut = async () => {
     setProfileOpen(false);
-    logout();
+    const result = await logout();
+    if (!result.serverLogoutSucceeded) {
+      addToast({
+        title: 'Signed out locally',
+        message: 'The server logout audit could not be confirmed.',
+        type: 'warning',
+      });
+    }
     navigate('/login');
   };
 

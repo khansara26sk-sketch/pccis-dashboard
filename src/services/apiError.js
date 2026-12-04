@@ -25,6 +25,7 @@ export const getApiErrorMessage = (error, resource = 'request') => {
       error?.response?.data?.detail ??
       error?.message
   );
+  const requestUrl = error?.originalError?.config?.url ?? error?.config?.url;
 
   if (
     error?.isNetworkError ||
@@ -36,6 +37,9 @@ export const getApiErrorMessage = (error, resource = 'request') => {
   }
 
   if (status === 401) {
+    if (/(?:^|\/)api\/auth\/login(?:\?|$)/.test(requestUrl || '')) {
+      return detail || 'Invalid email or password.';
+    }
     return 'Your session is missing, invalid, or expired. Sign in again and retry.';
   }
 

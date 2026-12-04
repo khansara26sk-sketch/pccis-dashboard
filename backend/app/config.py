@@ -54,6 +54,8 @@ class Settings:
     # OCR configuration
     # None means pytesseract will search for Tesseract through system PATH.
     tesseract_cmd: str | None = None
+    enable_groq_extraction: bool = True
+    paddleocr_only: bool = False
 
     @property
     def max_upload_size_bytes(self) -> int:
@@ -337,6 +339,14 @@ def load_settings() -> Settings:
 
         # OCR: use configured executable or system PATH.
         tesseract_cmd=os.getenv("TESSERACT_CMD") or None,
+        enable_groq_extraction=_env_bool(
+            "ENABLE_GROQ_EXTRACTION",
+            True,
+        ),
+        paddleocr_only=_env_bool(
+            "PADDLEOCR_ONLY",
+            False,
+        ),
     )
 
 

@@ -1,5 +1,4 @@
 ﻿from datetime import datetime, time, timedelta, timezone
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -7,12 +6,19 @@ from sqlalchemy.orm import Session
 from app.models import Inspection, UserRole
 from app.models.enums import OverallResult, ReviewStatus
 
+INDIA_TZ = timezone(timedelta(hours=5, minutes=30))
+
 
 def get_dashboard_stats(db: Session, user):
-    # Admin and Senior Officer can see all inspections; Inspectors see only their own.
     filters = []
 
-    if user.role not in (UserRole.SENIOR_OFFICER, UserRole.ADMIN):
+    if user.role == UserRole.SENIOR_OFFICER:
+        filters.append(
+            Inspection.review_status.in_(
+                (ReviewStatus.IN_REVIEW, ReviewStatus.REVIEWED)
+            )
+        )
+    elif user.role != UserRole.ADMIN:
         filters.append(Inspection.inspector_id == user.id)
 
     def count_records(*extra_filters):
@@ -23,7 +29,7 @@ def get_dashboard_stats(db: Session, user):
         return db.scalar(statement) or 0
 
     # Today's date is calculated using India Standard Time.
-    local_tz = ZoneInfo("Asia/Kolkata")
+    local_tz = INDIA_TZ
     today = datetime.now(local_tz).date()
     tomorrow = today + timedelta(days=1)
 
@@ -47,7 +53,7 @@ def get_dashboard_stats(db: Session, user):
     )
 
     pending_reviews = count_records(
-        Inspection.review_status != ReviewStatus.REVIEWED
+        Inspection.review_status == ReviewStatus.IN_REVIEW
     )
 
     return {
@@ -58,10 +64,10 @@ def get_dashboard_stats(db: Session, user):
     }
 
 
-def get_reports_analytics(db: Session, user, range_label: str, category: str):
+def get_reports_analytics(db: Session, user, range_label: str):
     """Build report analytics from saved inspection screening results."""
 
-    local_tz = ZoneInfo("Asia/Kolkata")
+    local_tz = INDIA_TZ
     today = datetime.now(local_tz).date()
 
     if range_label == "Last 7 Days":
@@ -90,7 +96,13 @@ def get_reports_analytics(db: Session, user, range_label: str, category: str):
         Inspection.overall_result.is_not(None),
     ]
 
-    if user.role not in (UserRole.SENIOR_OFFICER, UserRole.ADMIN):
+    if user.role == UserRole.SENIOR_OFFICER:
+        filters.append(
+            Inspection.review_status.in_(
+                (ReviewStatus.IN_REVIEW, ReviewStatus.REVIEWED)
+            )
+        )
+    elif user.role != UserRole.ADMIN:
         filters.append(Inspection.inspector_id == user.id)
 
     statement = (
@@ -100,11 +112,6 @@ def get_reports_analytics(db: Session, user, range_label: str, category: str):
     )
 
     records = db.scalars(statement).all()
-
-    pass_count = sum(
-        1 for item in records
-        if item.overall_result == OverallResult.PASS
-    )
 
     issue_count = sum(
         1 for item in records
@@ -117,6 +124,7 @@ def get_reports_analytics(db: Session, user, range_label: str, category: str):
     )
 
     total = len(records)
+    other_count = total - issue_count - manual_count
 
     daily_counts = {}
 
@@ -125,62 +133,56 @@ def get_reports_analytics(db: Session, user, range_label: str, category: str):
         daily_counts[current_date] = {
             "date": current_date.strftime("%b %d"),
             "inspections": 0,
-            "compliant": 0,
             "issues": 0,
         }
         current_date += timedelta(days=1)
 
     for item in records:
-        record_date = item.inspection_date.date()
+        record_datetime = item.inspection_date
+        if record_datetime.tzinfo is None:
+            record_datetime = record_datetime.replace(tzinfo=timezone.utc)
+        record_date = record_datetime.astimezone(local_tz).date()
 
         if record_date in daily_counts:
             daily_counts[record_date]["inspections"] += 1
 
-            if item.overall_result == OverallResult.PASS:
-                daily_counts[record_date]["compliant"] += 1
-            elif item.overall_result == OverallResult.POTENTIAL_ISSUE:
+            if item.overall_result == OverallResult.POTENTIAL_ISSUE:
                 daily_counts[record_date]["issues"] += 1
 
-    screening_rate = (
-        round((pass_count / total) * 100, 1)
-        if total else 0
-    )
+    status_breakdown = [
+        {
+            "name": "Potential Issue",
+            "value": issue_count,
+            "color": "#DC2626",
+        },
+        {
+            "name": "Manual Review",
+            "value": manual_count,
+            "color": "#D97706",
+        },
+    ]
+    if other_count:
+        status_breakdown.append(
+            {
+                "name": "Other saved outcome",
+                "value": other_count,
+                "color": "#647067",
+            }
+        )
 
     return {
         "summary": {
             "totalAudited": total,
-            "complianceRate": f"{screening_rate}%",
-            "criticalInfractions": issue_count,
+            "complianceRate": None,
+            "criticalInfractions": None,
             "potentialIssueCount": issue_count,
             "manualReviewCount": manual_count,
             "avgInspectionTime": None,
             "penaltiesRecommended": None,
         },
         "trends": list(daily_counts.values()),
-        "statusBreakdown": [
-            {
-                "name": "Pass",
-                "value": pass_count,
-                "color": "#16A34A",
-            },
-            {
-                "name": "Potential Issue",
-                "value": issue_count,
-                "color": "#DC2626",
-            },
-            {
-                "name": "Manual Review",
-                "value": manual_count,
-                "color": "#D97706",
-            },
-        ],
-        "categories": [
-            {
-                "category": "Uncategorized",
-                "inspected": total,
-                "violations": issue_count,
-            }
-        ],
+        "statusBreakdown": status_breakdown,
+        "categories": [],
         "categoryFilterSupported": False,
     }
 

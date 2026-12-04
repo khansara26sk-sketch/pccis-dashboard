@@ -13,10 +13,14 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import {
+  getDashboardPathForRole,
+  isRoleAllowed,
+} from '../../utils/dashboardNavigation';
 
 const navItems = [
   { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { path: '/new-inspection', label: 'New Inspection', icon: ScanLine, highlight: true },
+  { path: '/new-inspection', label: 'New Inspection', icon: ScanLine, highlight: true, roles: ['Admin', 'Inspector'] },
   { path: '/ocr-results', label: 'OCR Results', icon: FileText },
   { path: '/compliance-results', label: 'Compliance Results', icon: Scale },
   { path: '/history', label: 'Inspection History', icon: History },
@@ -61,7 +65,7 @@ export default function Sidebar({ isCollapsed, setIsCollapsed, isMobileOpen, set
       >
         {/* Brand Header */}
         <div className="h-16 flex items-center px-4 justify-between border-b border-[#E5EDE6] dark:border-[#29382D]">
-          <Link to="/dashboard" className="flex items-center gap-3 overflow-hidden group">
+          <Link to={getDashboardPathForRole(user?.role)} className="flex items-center gap-3 overflow-hidden group">
             <div className="w-10 h-10 rounded-xl bg-[#15803D] dark:bg-[#22C55E] flex items-center justify-center text-white dark:text-[#101713] shrink-0 shadow-sm shadow-[#15803D]/20 group-hover:scale-105 transition-transform">
               <ShieldCheck className="w-5 h-5 stroke-[2.2]" />
             </div>
@@ -88,12 +92,15 @@ export default function Sidebar({ isCollapsed, setIsCollapsed, isMobileOpen, set
 
         {/* Navigation Items */}
         <div className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-          {navItems.map((item) => {
+          {navItems.filter((item) => isRoleAllowed(user?.role, item.roles)).map((item) => {
             const Icon = item.icon;
+            const itemPath = item.path === '/dashboard'
+              ? getDashboardPathForRole(user?.role)
+              : item.path;
             return (
               <NavLink
-                key={item.path}
-                to={item.path}
+                key={itemPath}
+                to={itemPath}
                 onClick={() => setIsMobileOpen(false)}
                 className={({ isActive }) =>
                   `flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-medium transition-all group relative ${

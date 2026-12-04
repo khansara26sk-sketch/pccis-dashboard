@@ -1,4 +1,12 @@
 import axios from 'axios';
+import { isCurrentSessionUnauthorized } from '../utils/authValidation';
+
+export const AUTH_SESSION_INVALID_EVENT = 'pccis:auth-session-invalid';
+
+const isPublicAuthRequest = (url) =>
+  /(?:^|\/)api\/auth\/(?:login|register|google)$/.test(
+    typeof url === 'string' ? url.split('?')[0].replace(/\/+$/, '') : ''
+  );
 
 // Get base URL with fallback hierarchy: localStorage override -> env variable -> default localhost
 export const getApiBaseUrl = () => {
@@ -32,7 +40,14 @@ apiClient.interceptors.request.use(
   (config) => {
     config.baseURL = getApiBaseUrl();
     const token = localStorage.getItem('pccis_token');
-    if (token) {
+    if (isPublicAuthRequest(config.url)) {
+      if (typeof config.headers?.delete === 'function') {
+        config.headers.delete('Authorization');
+      } else if (config.headers) {
+        delete config.headers.Authorization;
+        delete config.headers.authorization;
+      }
+    } else if (token) {
       config.headers['Authorization'] = `Bearer ${token}`;
     }
     return config;
@@ -48,6 +63,18 @@ apiClient.interceptors.response.use(
   (error) => {
     const status = error.response ? error.response.status : null;
     const message = error.response?.data?.detail || error.message || 'An unexpected API error occurred';
+    const request = error.config;
+
+    if (
+      !isPublicAuthRequest(request?.url) &&
+      !request?._authFailureHandled &&
+      isCurrentSessionUnauthorized(error, localStorage.getItem('pccis_token'))
+    ) {
+      request._authFailureHandled = true;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event(AUTH_SESSION_INVALID_EVENT));
+      }
+    }
 
     // Log API warning cleanly
     console.warn(`[PCCIS API] ${error.config?.method?.toUpperCase()} ${error.config?.url} returned ${status}: ${message}`);

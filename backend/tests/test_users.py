@@ -15,6 +15,17 @@ def test_senior_officer_cannot_list_users(client, create_user, auth_headers):
     assert client.get("/api/users", headers=auth_headers(officer)).status_code == 403
 
 
+def test_senior_officer_cannot_change_roles(client, create_user, auth_headers):
+    officer = create_user(email="officer@example.com", role=UserRole.SENIOR_OFFICER)
+    target = create_user(email="target@example.com")
+    response = client.patch(
+        f"/api/users/{target.id}/role",
+        json={"role": "Admin"},
+        headers=auth_headers(officer),
+    )
+    assert response.status_code == 403
+
+
 def test_admin_can_list_users_with_pagination(client, create_user, auth_headers):
     admin = create_user(email="admin@example.com", role=UserRole.ADMIN)
     for i in range(3):
@@ -48,6 +59,20 @@ def test_admin_can_change_role_and_it_takes_effect_immediately(client, create_us
     assert response.status_code == 200 and response.json()["role"] == "Admin"
     # Same token, new role: roles are read from the database, not baked into the token.
     assert client.get("/api/users", headers=target_headers).status_code == 200
+
+
+def test_admin_can_promote_inspector_to_senior_officer(client, create_user, auth_headers):
+    admin = create_user(email="admin@example.com", role=UserRole.ADMIN)
+    inspector = create_user(email="inspector@example.com")
+
+    response = client.patch(
+        f"/api/users/{inspector.id}/role",
+        json={"role": "Senior Officer"},
+        headers=auth_headers(admin),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["role"] == "Senior Officer"
 
 
 def test_admin_cannot_change_own_role(client, create_user, auth_headers):
