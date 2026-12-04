@@ -66,6 +66,13 @@ class Settings:
         return self.upload_dir / "originals"
 
 
+def _normalize_database_url(url: str) -> str:
+    """Render may hand out postgres://, which SQLAlchemy 2 rejects."""
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
+
+
 def _resolve_sqlite_url(url: str) -> str:
     """Make relative SQLite paths relative to backend/, not the current directory."""
     if not url.startswith(SQLITE_PREFIX):
@@ -308,9 +315,11 @@ def load_settings() -> Settings:
     return Settings(
         environment=environment,
         database_url=_resolve_sqlite_url(
-            os.getenv(
-                "DATABASE_URL",
-                "sqlite:///./pccis.db",
+            _normalize_database_url(
+                os.getenv(
+                    "DATABASE_URL",
+                    "sqlite:///./pccis.db",
+                )
             )
         ),
         jwt_secret_key=secret,
