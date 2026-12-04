@@ -4,6 +4,8 @@ import tailwindcss from '@tailwindcss/vite'
 
 // https://vite.dev/config/
 export default defineConfig({
+  // GitHub Pages serves this site from /pccis-dashboard/, not from /
+  base: '/pccis-dashboard/',
   plugins: [
     tailwindcss(),
     react()
