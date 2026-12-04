@@ -1,11 +1,13 @@
-from typing import Annotated
+from datetime import date
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from app.models.enums import InspectionStatus
+
 from app.database import get_db
 from app.dependencies.auth import CurrentUser
-from app.models import Inspection
+from app.models import Inspection, InspectionStatus, UserRole
 from app.schemas.inspections import InspectionCreate, InspectionRead
 from app.services import inspection_service
 
@@ -25,6 +27,11 @@ DbSession = Annotated[Session, Depends(get_db)]
     responses={401: {"description": "Missing or invalid access token"}},
 )
 def create_inspection(payload: InspectionCreate, current_user: CurrentUser, db: DbSession) -> Inspection:
+    if current_user.role not in (UserRole.INSPECTOR, UserRole.ADMIN):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Inspectors and Admins may create inspections.",
+        )
     return inspection_service.create_inspection(db, current_user, payload.product_name)
 
 @router.get(
@@ -35,18 +42,46 @@ def create_inspection(payload: InspectionCreate, current_user: CurrentUser, db: 
 def list_inspections(
     current_user: CurrentUser,
     db: DbSession,
+    response: Response,
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=20, ge=1, le=100),
     search: str | None = None,
     inspection_status: InspectionStatus | None = Query(default=None, alias="status"),
-):
+    inspection_date: date | None = None,
+    response_format: Literal["json", "csv"] = Query(default="json", alias="format"),
+) -> list[InspectionRead] | StreamingResponse:
+    filters = {
+        "search": search,
+        "status": inspection_status.value if inspection_status else None,
+        "inspection_date": inspection_date,
+    }
+
+    if response_format == "csv":
+        return StreamingResponse(
+            inspection_service.iter_inspection_csv(
+                db,
+                current_user,
+                **filters,
+            ),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": 'attachment; filename="pccis-inspections.csv"',
+            },
+        )
+
+    response.headers["X-Total-Count"] = str(
+        inspection_service.count_inspections(
+            db,
+            current_user,
+            **filters,
+        )
+    )
     return inspection_service.list_inspections(
         db,
         current_user,
         skip=skip,
         limit=limit,
-        search=search,
-        status=inspection_status.value if inspection_status else None,
+        **filters,
     )
 
 

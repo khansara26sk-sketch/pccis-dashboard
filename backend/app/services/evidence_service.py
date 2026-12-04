@@ -3,10 +3,12 @@
 
 import logging
 from datetime import datetime, timezone
+import math
+from numbers import Real
 from pathlib import Path
 from typing import BinaryIO
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -17,6 +19,7 @@ from app.models import (
     InspectionStatus,
     OCRStatus,
     PreprocessingStatus,
+    RuleResult,
     User,
 )
 from app.services.audit_service import record_event
@@ -30,7 +33,7 @@ from app.services.image_service import (
     preprocess_image,
     validate_image_bytes,
 )
-from app.services.ocr_service import OCRProcessingError, extract_text
+from app.services.ocr_service import OCRProcessingError, OCRResult, extract_text
 from app.services.storage_service import (
     StorageError,
     delete_quietly,
@@ -131,6 +134,66 @@ def processed_path(
     )
 
 
+def invalidate_inspection_screening(
+    db: Session,
+    inspection: Inspection,
+) -> None:
+    db.execute(
+        delete(RuleResult).where(
+            RuleResult.inspection_id == inspection.id
+        )
+    )
+    inspection.overall_result = None
+    inspection.status = InspectionStatus.IMAGE_UPLOADED
+
+
+def _persist_ocr_failure(
+    db: Session,
+    *,
+    evidence_id: int,
+    inspection_id: int,
+    user_id: int,
+) -> None:
+    db.rollback()
+    failed_evidence = db.get(ImageEvidence, evidence_id)
+
+    if failed_evidence is None:
+        raise EvidenceNotFound()
+
+    failed_evidence.ocr_status = OCRStatus.FAILED
+    failed_evidence.ocr_error = "OCR processing failed"
+
+    record_event(
+        db,
+        user_id=user_id,
+        inspection_id=inspection_id,
+        action="evidence.ocr_failed",
+        details={
+            "evidence_id": evidence_id,
+            "error": failed_evidence.ocr_error,
+        },
+    )
+
+    db.commit()
+
+
+def _validate_ocr_result(result: object) -> OCRResult:
+    if not isinstance(result, OCRResult):
+        raise OCRProcessingError("OCR returned a malformed result")
+    if not isinstance(result.text, str) or not result.text.strip():
+        raise OCRProcessingError("OCR returned no usable text")
+    if result.confidence is not None:
+        confidence = result.confidence
+        if (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, Real)
+            or not math.isfinite(confidence)
+            or not 0.0 <= confidence <= 100.0
+        ):
+            raise OCRProcessingError("OCR returned malformed confidence")
+    return result
+
+
 def run_ocr(
     db: Session,
     *,
@@ -139,173 +202,223 @@ def run_ocr(
     user: User,
     image_path: Path,
 ) -> None:
-    """Extract OCR text, enrich fields with Groq, and save results."""
+    """Extract OCR text, optionally enrich fields with Groq, and save results."""
+
+    evidence_id = evidence.id
+    inspection_id = evidence.inspection_id
+    user_id = user.id
 
     evidence.ocr_status = OCRStatus.PENDING
     evidence.ocr_error = None
+    inspection = db.get(Inspection, inspection_id)
+    if inspection is not None:
+        invalidate_inspection_screening(db, inspection)
 
     record_event(
         db,
-        user_id=user.id,
-        inspection_id=evidence.inspection_id,
+        user_id=user_id,
+        inspection_id=inspection_id,
         action="evidence.ocr_started",
-        details={"evidence_id": evidence.id},
+        details={"evidence_id": evidence_id},
     )
 
     db.commit()
 
     try:
-        result = extract_text(image_path, settings)
-
+        result = _validate_ocr_result(extract_text(image_path, settings))
     except OCRProcessingError:
         logger.exception(
             "OCR failed for evidence %s",
-            evidence.id,
+            evidence_id,
+        )
+        _persist_ocr_failure(
+            db,
+            evidence_id=evidence_id,
+            inspection_id=inspection_id,
+            user_id=user_id,
+        )
+        return
+    except Exception:
+        logger.exception(
+            "Unexpected OCR failure for evidence %s",
+            evidence_id,
+        )
+        try:
+            _persist_ocr_failure(
+                db,
+                evidence_id=evidence_id,
+                inspection_id=inspection_id,
+                user_id=user_id,
+            )
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "Could not persist OCR failure for evidence %s",
+                evidence_id,
+            )
+        raise
+
+    try:
+        # Save complete OCR text.
+        extracted_field = db.scalar(
+            select(ExtractedField).where(
+                ExtractedField.evidence_id == evidence_id,
+                ExtractedField.field_name == "ocr_text",
+            )
         )
 
-        evidence.ocr_status = OCRStatus.FAILED
-        evidence.ocr_error = "OCR processing failed"
+        if extracted_field is None:
+            extracted_field = ExtractedField(
+                inspection_id=inspection_id,
+                evidence_id=evidence_id,
+                field_name="ocr_text",
+            )
+            db.add(extracted_field)
+
+        extracted_field.extracted_value = result.text
+        extracted_field.source_text = result.text
+        extracted_field.confidence = result.confidence
+
+        # STEP 1: Existing rule-based extraction.
+        # PaddleOCR candidates are used when available.
+        product_fields = extract_product_fields(
+            list(result.candidate_results)
+            if result.candidate_results
+            else result.text
+        )
+        manually_corrected_product_name = db.scalar(
+            select(ExtractedField.id)
+            .where(
+                ExtractedField.inspection_id == inspection_id,
+                ExtractedField.field_name == "product_name",
+                ExtractedField.manually_corrected.is_(True),
+            )
+            .limit(1)
+        )
+        if (
+            inspection is not None
+            and manually_corrected_product_name is None
+            and not (inspection.product_name or "").strip()
+            and isinstance(product_fields.product_name, str)
+            and product_fields.product_name.strip()
+        ):
+            inspection.product_name = product_fields.product_name.strip()
+
+        structured_fields = {
+            "product_name": product_fields.product_name,
+            "batch_number": product_fields.batch_number,
+            "manufacturing_date": product_fields.manufacturing_date,
+            "expiry_date": product_fields.expiry_date,
+            "manufacturer": product_fields.manufacturer,
+            "address": product_fields.address,
+            "net_quantity": product_fields.net_quantity,
+            "mrp": product_fields.mrp,
+            "consumer_care": product_fields.consumer_care,
+            "country_of_origin": product_fields.country_of_origin,
+        }
+
+        field_confidences = dict(product_fields.field_confidences)
+
+        # STEP 2: Optional Groq extraction for fields missed by deterministic rules.
+        if settings.enable_groq_extraction:
+            try:
+                groq_fields = extract_fields_with_groq(result.text)
+
+                if groq_fields:
+                    for field_name, groq_value in groq_fields.items():
+                        if field_name not in structured_fields:
+                            continue
+
+                        # Do not overwrite an existing rule-based value.
+                        if not structured_fields[field_name] and groq_value:
+                            structured_fields[field_name] = groq_value
+
+                            # This is OCR confidence, not calibrated LLM confidence.
+                            field_confidences[field_name] = None
+
+                logger.info(
+                    "Groq extraction completed for evidence %s",
+                    evidence_id,
+                )
+            except Exception:
+                # Rule-based extraction remains available if Groq fails.
+                logger.exception(
+                    "Groq extraction failed for evidence %s; "
+                    "keeping rule-based results",
+                    evidence_id,
+                )
+
+        logger.info(
+            "Structured fields populated for evidence %s: %s",
+            evidence_id,
+            [
+                name
+                for name, value in structured_fields.items()
+                if value
+            ],
+        )
+
+        # STEP 3: Save structured fields.
+        for field_name, field_value in structured_fields.items():
+
+            field_record = db.scalar(
+                select(ExtractedField).where(
+                    ExtractedField.evidence_id == evidence_id,
+                    ExtractedField.field_name == field_name,
+                )
+            )
+
+            if field_record is None:
+                field_record = ExtractedField(
+                    inspection_id=inspection_id,
+                    evidence_id=evidence_id,
+                    field_name=field_name,
+                )
+                db.add(field_record)
+
+            # Never overwrite manually corrected values.
+            if field_record.manually_corrected:
+                continue
+
+            field_record.extracted_value = field_value
+            field_record.source_text = result.text
+            field_record.confidence = field_confidences.get(field_name)
+
+        evidence.ocr_status = OCRStatus.COMPLETED
+        evidence.ocr_error = None
 
         record_event(
             db,
-            user_id=user.id,
-            inspection_id=evidence.inspection_id,
-            action="evidence.ocr_failed",
+            user_id=user_id,
+            inspection_id=inspection_id,
+            action="evidence.ocr_completed",
             details={
-                "evidence_id": evidence.id,
-                "error": evidence.ocr_error,
+                "evidence_id": evidence_id,
+                "character_count": len(result.text),
+                "confidence": result.confidence,
             },
         )
 
         db.commit()
-        return
-
-    # Save complete OCR text.
-    extracted_field = db.scalar(
-        select(ExtractedField).where(
-            ExtractedField.evidence_id == evidence.id,
-            ExtractedField.field_name == "ocr_text",
-        )
-    )
-
-    if extracted_field is None:
-        extracted_field = ExtractedField(
-            inspection_id=evidence.inspection_id,
-            evidence_id=evidence.id,
-            field_name="ocr_text",
-        )
-        db.add(extracted_field)
-
-    extracted_field.extracted_value = result.text
-    extracted_field.source_text = result.text
-    extracted_field.confidence = result.confidence
-
-    # STEP 1: Existing rule-based extraction.
-    # PaddleOCR candidates are used when available.
-    product_fields = extract_product_fields(
-        list(result.candidate_results)
-        if result.candidate_results
-        else result.text
-    )
-
-    structured_fields = {
-        "product_name": product_fields.product_name,
-        "batch_number": product_fields.batch_number,
-        "manufacturing_date": product_fields.manufacturing_date,
-        "expiry_date": product_fields.expiry_date,
-        "manufacturer": product_fields.manufacturer,
-        "address": product_fields.address,
-        "net_quantity": product_fields.net_quantity,
-        "mrp": product_fields.mrp,
-        "consumer_care": product_fields.consumer_care,
-        "country_of_origin": product_fields.country_of_origin,
-    }
-
-    field_confidences = dict(product_fields.field_confidences)
-
-    # STEP 2: Groq extraction.
-    # Groq is used to fill fields missed by rule-based extraction.
-    try:
-        groq_fields = extract_fields_with_groq(result.text)
-
-        if groq_fields:
-            for field_name, groq_value in groq_fields.items():
-
-                if field_name not in structured_fields:
-                    continue
-
-                # Do not overwrite an existing rule-based value.
-                if not structured_fields[field_name] and groq_value:
-                    structured_fields[field_name] = groq_value
-
-                    # This is OCR confidence, not calibrated LLM confidence.
-                    field_confidences[field_name] = None
-
-        logger.info(
-            "Groq extraction completed for evidence %s",
-            evidence.id,
-        )
-
     except Exception:
-        # Rule-based extraction remains available if Groq fails.
         logger.exception(
-            "Groq extraction failed for evidence %s; "
-            "keeping rule-based results",
-            evidence.id,
+            "Unexpected OCR extraction or persistence failure for evidence %s",
+            evidence_id,
         )
-
-    logger.info(
-        "Structured fields populated for evidence %s: %s",
-        evidence.id,
-        [
-            name
-            for name, value in structured_fields.items()
-            if value
-        ],
-    )
-
-    # STEP 3: Save structured fields.
-    for field_name, field_value in structured_fields.items():
-
-        field_record = db.scalar(
-            select(ExtractedField).where(
-                ExtractedField.evidence_id == evidence.id,
-                ExtractedField.field_name == field_name,
+        try:
+            _persist_ocr_failure(
+                db,
+                evidence_id=evidence_id,
+                inspection_id=inspection_id,
+                user_id=user_id,
             )
-        )
-
-        if field_record is None:
-            field_record = ExtractedField(
-                inspection_id=evidence.inspection_id,
-                evidence_id=evidence.id,
-                field_name=field_name,
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "Could not persist OCR failure for evidence %s",
+                evidence_id,
             )
-            db.add(field_record)
-
-        # Never overwrite manually corrected values.
-        if field_record.manually_corrected:
-            continue
-
-        field_record.extracted_value = field_value
-        field_record.source_text = result.text
-        field_record.confidence = field_confidences.get(field_name)
-
-    evidence.ocr_status = OCRStatus.COMPLETED
-    evidence.ocr_error = None
-
-    record_event(
-        db,
-        user_id=user.id,
-        inspection_id=evidence.inspection_id,
-        action="evidence.ocr_completed",
-        details={
-            "evidence_id": evidence.id,
-            "character_count": len(result.text),
-            "confidence": result.confidence,
-        },
-    )
-
-    db.commit()
+        raise
 
 
 def upload_evidence(
@@ -413,8 +526,7 @@ def upload_evidence(
             },
         )
 
-        if inspection.status == InspectionStatus.DRAFT:
-            inspection.status = InspectionStatus.IMAGE_UPLOADED
+        invalidate_inspection_screening(db, inspection)
 
         db.commit()
 

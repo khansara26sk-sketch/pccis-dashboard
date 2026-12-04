@@ -49,6 +49,27 @@ def _load_inspection(db: Session, user, inspection_id: int) -> Inspection:
         ) from None
 
 
+def _load_editable_inspection(
+    db: Session,
+    user,
+    inspection_id: int,
+) -> Inspection:
+    try:
+        return inspection_service.get_editable_inspection(
+            db, user, inspection_id
+        )
+    except inspection_service.InspectionNotFound:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            "Inspection not found",
+        ) from None
+    except inspection_service.InspectionLocked:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This inspection is submitted or finalized and cannot be changed.",
+        ) from None
+
+
 def _load_evidence(
     db: Session,
     inspection: Inspection,
@@ -132,7 +153,7 @@ def upload_evidence(
     db: DbSession,
     settings: SettingsDep,
 ) -> EvidenceRead:
-    inspection = _load_inspection(db, current_user, inspection_id)
+    inspection = _load_editable_inspection(db, current_user, inspection_id)
     allowed = ", ".join(
         fmt.upper() for fmt in settings.allowed_image_formats
     )
@@ -252,7 +273,7 @@ def get_structured_fields(
     current_user: CurrentUser,
     db: DbSession,
 ):
-    inspection = _load_inspection(db, current_user, inspection_id)
+    inspection = _load_editable_inspection(db, current_user, inspection_id)
     evidence = _load_evidence(db, inspection, evidence_id)
 
     result = ocr_result_service.get_structured_fields(
@@ -274,7 +295,7 @@ def update_structured_fields(
     db: DbSession,
     corrections: dict[str, str | None] = Body(...),
 ):
-    inspection = _load_inspection(db, current_user, inspection_id)
+    inspection = _load_editable_inspection(db, current_user, inspection_id)
     evidence = _load_evidence(db, inspection, evidence_id)
 
     allowed_fields = {
@@ -320,10 +341,15 @@ def update_structured_fields(
             )
             db.add(record)
 
-        record.extracted_value = value.strip() if value else None
+        corrected_value = value.strip() if value and value.strip() else None
+        record.extracted_value = corrected_value
         record.manually_corrected = True
         record.corrected_by = current_user.id
 
+        if field_name == "product_name":
+            inspection.product_name = corrected_value
+
+    evidence_service.invalidate_inspection_screening(db, inspection)
     db.commit()
 
     return ocr_result_service.get_structured_fields(
@@ -412,7 +438,7 @@ def reprocess_evidence(
     db: DbSession,
     settings: SettingsDep,
 ) -> EvidenceRead:
-    inspection = _load_inspection(db, current_user, inspection_id)
+    inspection = _load_editable_inspection(db, current_user, inspection_id)
     evidence = _load_evidence(db, inspection, evidence_id)
 
     evidence_service.run_preprocessing(

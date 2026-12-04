@@ -195,15 +195,24 @@ def generate_inspection_pdf(report: Mapping[str, Any]) -> BytesIO:
     ))
 
     story.append(Paragraph("Extracted Product Fields", section_style))
-    field_rows = [[cell("Field", bold=True), cell("Extracted Value", bold=True)]]
+    field_rows = [[
+        cell("Field", bold=True),
+        cell("Extracted Value", bold=True),
+        cell("Status", bold=True),
+    ]]
     for field in extracted_fields:
         field_rows.append([
             cell(_get_value(field, "field_name")),
             cell(_get_value(field, "extracted_value")),
+            cell(_get_value(field, "status")),
         ])
     if not extracted_fields:
-        field_rows.append([cell("No extracted fields"), cell("")])
-    story.append(make_table(field_rows, two_columns, repeat_rows=1))
+        field_rows.append([cell("No extracted fields"), cell(""), cell("")])
+    story.append(make_table(
+        field_rows,
+        [48 * mm, 88 * mm, 34 * mm],
+        repeat_rows=1,
+    ))
 
     story.append(Paragraph("Compliance Screening Results", section_style))
     rule_rows = [[cell("Rule", bold=True), cell("Status", bold=True)]]

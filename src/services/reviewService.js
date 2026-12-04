@@ -50,3 +50,12 @@ export const submitInspectionReview = async (
 
   return response.data;
 };
+
+export const submitInspectionForReview = async (inspectionId) => {
+  validateInspectionId(inspectionId);
+
+  const response = await apiClient.post(
+    `/api/inspections/${inspectionId}/submit`
+  );
+  return response.data;
+};

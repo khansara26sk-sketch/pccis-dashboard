@@ -55,7 +55,7 @@ export default function ComplianceDonutChart({ data = [] }) {
             {total}
           </span>
           <span className="text-[10px] uppercase font-semibold text-[#647067] dark:text-[#A3B3A6]">
-            Total Labels
+            Outcomes
           </span>
         </div>
       </div>

@@ -9,7 +9,9 @@ from app.models import (
     ImageEvidence,
     Inspection,
     InspectionReview,
+    OCRStatus,
     RuleResult,
+    ReviewStatus,
     User,
     UserRole,
 )
@@ -17,6 +19,7 @@ from app.services.review_service import (
     ReviewInspectionNotFound,
     ReviewPermissionError,
 )
+from app.services.field_extraction_service import get_field_status
 
 
 REPORT_DISCLAIMER = (
@@ -45,7 +48,12 @@ def get_inspection_report(
 
     can_view = (
         inspection.inspector_id == user.id
-        or user.role in (UserRole.SENIOR_OFFICER, UserRole.ADMIN)
+        or user.role == UserRole.ADMIN
+        or (
+            user.role == UserRole.SENIOR_OFFICER
+            and inspection.review_status
+            in (ReviewStatus.IN_REVIEW, ReviewStatus.REVIEWED)
+        )
     )
 
     if not can_view:
@@ -60,14 +68,46 @@ def get_inspection_report(
             .order_by(ImageEvidence.uploaded_at.desc())
         ).all()
     )
+    completed_evidence_ids = {
+        row.id
+        for row in evidence
+        if row.ocr_status == OCRStatus.COMPLETED
+    }
 
-    extracted_fields = list(
+    extracted_field_rows = list(
         db.scalars(
             select(ExtractedField)
             .where(ExtractedField.inspection_id == inspection_id)
             .order_by(ExtractedField.created_at.desc())
         ).all()
     )
+    extracted_fields = []
+    for field in extracted_field_rows:
+        is_current = (
+            field.evidence_id is None
+            or field.manually_corrected
+            or field.evidence_id in completed_evidence_ids
+        )
+        value = field.extracted_value if is_current else None
+        extracted_fields.append(
+            {
+                "id": field.id,
+                "inspection_id": field.inspection_id,
+                "evidence_id": field.evidence_id,
+                "field_name": field.field_name,
+                "extracted_value": value,
+                "status": get_field_status(
+                    field.field_name,
+                    value,
+                    manually_corrected=field.manually_corrected,
+                ),
+                "confidence": field.confidence if is_current else None,
+                "source_text": field.source_text if is_current else None,
+                "manually_corrected": field.manually_corrected,
+                "corrected_by": field.corrected_by,
+                "created_at": field.created_at,
+            }
+        )
 
     rule_results = list(
         db.scalars(

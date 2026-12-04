@@ -62,6 +62,10 @@ DATE_FORMATS = [
     "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d",
 ]
 
+PARTIAL_DATE_PATTERN = re.compile(
+    r"^(?:0?[1-9]|1[0-2])(?:[/-](?:\d{2}|\d{4})|\.\d{4})$"
+)
+
 
 # -------------------------------------------------------------------
 # Labels
@@ -139,8 +143,16 @@ ALL_LABELS = [
 ]
 
 
-def get_field_status(field_name: str, value: str | None) -> str:
+def get_field_status(
+    field_name: str,
+    value: str | None,
+    *,
+    manually_corrected: bool = False,
+) -> str:
     """Determine whether an extracted field needs manual review."""
+
+    if manually_corrected:
+        return "verified" if value else "not_detected"
 
     if not value or not value.strip():
         return "not_detected"
@@ -148,6 +160,9 @@ def get_field_status(field_name: str, value: str | None) -> str:
     value = value.strip()
 
     if field_name in {"manufacturing_date", "expiry_date"}:
+        if PARTIAL_DATE_PATTERN.fullmatch(value):
+            return "needs_review"
+
         for date_format in DATE_FORMATS:
             try:
                 datetime.strptime(value, date_format)
@@ -250,22 +265,147 @@ def _extract_date(
     field_name: str = "manufacturing_date",
 ) -> str | None:
 
+    if field_name == "expiry_date":
+        preceding_candidate = _extract_preceding_use_by_date(text)
+        if (
+            preceding_candidate
+            and get_field_status(field_name, preceding_candidate) != "not_detected"
+        ):
+            return preceding_candidate
+
     raw_value = _extract_label_value(text, labels)
 
     if not raw_value:
         return None
 
     match = DATE_PATTERN.search(raw_value[:80])
+    if match:
+        candidate = match.group(0)
+        if get_field_status(field_name, candidate) != "not_detected":
+            return candidate
 
-    if not match:
-        return None
+    if field_name == "manufacturing_date":
+        lines = text.splitlines()
+        label_pattern = re.compile(
+            r"(?i)^\s*(?:manufacturing\s*date|date\s*of\s*(?:manufacture|mfg|mfd)"
+            r"|manufactured|mfg(?:[\s.,]*date)?|mfd(?:[\s.,]*date)?"
+            r")\s*[:.,\-]*\s*$"
+        )
+        for label_index, line in enumerate(lines):
+            if not label_pattern.fullmatch(line.strip()):
+                continue
+            for candidate_index in (label_index + 1, label_index + 2):
+                if candidate_index >= len(lines):
+                    break
+                candidate_line = lines[candidate_index].strip()
+                if not candidate_line:
+                    continue
+                if candidate_index == label_index + 2:
+                    intervening = lines[label_index + 1].strip()
+                    if (
+                        not intervening
+                        or len(intervening) > 12
+                        or DATE_PATTERN.search(intervening)
+                    ):
+                        continue
+                candidate_match = DATE_PATTERN.fullmatch(candidate_line)
+                if candidate_match:
+                    candidate = candidate_match.group(0)
+                    if get_field_status(field_name, candidate) != "not_detected":
+                        return candidate
 
-    candidate = match.group(0)
+    return None
 
-    if get_field_status(field_name, candidate) == "not_detected":
-        return None
 
-    return candidate
+DATE_CONTEXT_LABELS = (
+    r"manufacturing\s*date|date\s*of\s*manufacture|date\s*of\s*mfg|"
+    r"date\s*of\s*mfd|mfg[\s.,]*date|mfd[\s.,]*date|mfg|mfd|"
+    r"packed\s*date|packing\s*date|date\s*of\s*packing|date\s*of\s*pkd|"
+    r"pkd\.?|expiry\s*date|expiration\s*date|date\s*of\s*expiry|"
+    r"best\s*before|use\s*(?:before|by)|useby"
+)
+DATE_CONTEXT_LABEL_PATTERN = re.compile(
+    rf"(?i)(?<!\w)(?:{DATE_CONTEXT_LABELS})(?!\w)"
+)
+DATE_CONTEXT_LABEL_LINE_PATTERN = re.compile(
+    rf"(?i)^\s*(?:{DATE_CONTEXT_LABELS})\s*[:.,\-]?\s*$"
+)
+USE_BY_LABEL_LINE_PATTERN = re.compile(
+    r"(?i)^\s*(?:use\s*(?:before|by)|useby)\s*[:.,\-]?\s*$"
+)
+
+
+def _date_has_explicit_context(
+    lines: list[str],
+    line_index: int,
+    date_start: int,
+) -> bool:
+    if DATE_CONTEXT_LABEL_PATTERN.search(lines[line_index][:date_start]):
+        return True
+
+    for offset in (1, 2):
+        candidate_index = line_index - offset
+        if candidate_index < 0:
+            break
+
+        if offset == 2:
+            intervening = lines[line_index - 1].strip()
+            if intervening and (
+                len(intervening) > 12
+                or DATE_CONTEXT_LABEL_LINE_PATTERN.fullmatch(intervening)
+                or DATE_PATTERN.search(intervening)
+            ):
+                continue
+
+        candidate = lines[candidate_index].strip()
+        if DATE_CONTEXT_LABEL_LINE_PATTERN.fullmatch(candidate) is not None:
+            return True
+
+    return False
+
+
+def _extract_preceding_use_by_date(text: str) -> str | None:
+    """Use a preceding date only when nearby date evidence is unambiguous."""
+
+    lines = text.splitlines()
+    for label_index, line in enumerate(lines):
+        if not USE_BY_LABEL_LINE_PATTERN.fullmatch(line.strip()):
+            continue
+
+        date_index = label_index - 1
+        while date_index >= 0 and not lines[date_index].strip():
+            date_index -= 1
+        if date_index < 0:
+            continue
+
+        date_line = lines[date_index].strip(" \t:.,;")
+        date_match = DATE_PATTERN.fullmatch(date_line)
+        if not date_match:
+            continue
+
+        date_start = lines[date_index].find(date_match.group(0))
+        if _date_has_explicit_context(lines, date_index, date_start):
+            continue
+
+        ambiguous = False
+        for other_index in range(max(0, label_index - 3), label_index):
+            if other_index == date_index:
+                continue
+            for other_match in DATE_PATTERN.finditer(lines[other_index]):
+                if not _date_has_explicit_context(
+                    lines,
+                    other_index,
+                    other_match.start(),
+                ):
+                    ambiguous = True
+                    break
+            if ambiguous:
+                break
+
+        if not ambiguous:
+            return date_match.group(0)
+
+    return None
 
 
 # -------------------------------------------------------------------
@@ -454,7 +594,6 @@ def _extract_manufacturer(text: str) -> str | None:
             r"manufactured\s*by",
             r"mfd\.?\s*by",
             r"mfg\.?\s*by",
-            r"marketed\s*by",
             r"packed\s*by",
             r"imported\s*by",
             r"manufacturer",
@@ -477,6 +616,14 @@ def _extract_manufacturer(text: str) -> str | None:
         ):
             return first_line[:60].strip(" :.,-")
 
+    normalized_text = re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    marketer_brand_owner_context = re.search(
+        r"(?i)\b(?:marketed(?:\s+by)?|brand\s+owned(?:\s+by)?)\b",
+        normalized_text,
+    )
+    if marketer_brand_owner_context:
+        return None
+
     company_pattern = re.compile(
         r"\b([A-Z][A-Za-z0-9&.,'()\s]{2,60}?"
         r"(?:PVT\.?\)?\s*LTD\.?|"
@@ -488,11 +635,55 @@ def _extract_manufacturer(text: str) -> str | None:
         r"PVT\.?))",
         re.IGNORECASE,
     )
+    role_only_company_pattern = re.compile(
+        r"(?i)\b(?:marketed\s+by|brand\s+owned\s+by)\b"
+    )
+    role_heading_pattern = re.compile(
+        r"(?i)^\s*(?:marketed\s+by|brand\s+owned\s+by)\s*[:.,-]?\s*$"
+    )
+    lines = text.splitlines()
 
-    for line in text.splitlines():
+    for line_index, line in enumerate(lines):
         line = line.strip(" :.,-|")
+        normalized_line = re.sub(
+            r"[^a-z0-9]+",
+            " ",
+            line.lower(),
+        ).strip()
 
-        if not line or re.search(r"(?i)pkg\.?\s*material", line):
+        if (
+            not line
+            or re.search(r"(?i)pkg\.?\s*material", line)
+            or role_only_company_pattern.search(line)
+            or re.search(
+                r"(?i)\b(?:marketed by|brand owned by)\b",
+                normalized_line,
+            )
+        ):
+            continue
+
+        preceding_lines = []
+        previous_index = line_index - 1
+        while previous_index >= 0 and len(preceding_lines) < 3:
+            preceding_line = lines[previous_index].strip()
+            if preceding_line:
+                preceding_lines.append(preceding_line)
+            previous_index -= 1
+
+        role_context = False
+        for line_count in range(1, len(preceding_lines) + 1):
+            normalized_context = re.sub(
+                r"[^a-z0-9]+",
+                " ",
+                " ".join(reversed(preceding_lines[:line_count])).lower(),
+            ).strip()
+            if re.search(
+                r"(?i)\b(?:marketed by|brand owned by)\b",
+                normalized_context,
+            ):
+                role_context = True
+                break
+        if role_context:
             continue
 
         match = company_pattern.search(line)
@@ -518,7 +709,7 @@ def _extract_manufacturer(text: str) -> str | None:
 # -------------------------------------------------------------------
 
 def _extract_address(text: str) -> str | None:
-    """Extract the complete manufacturer address where its block is identifiable."""
+    """Extract an identifiable company address without assigning its role."""
 
     # Prefer the address block following a manufacturer/packer heading.
     lines = [line.strip(" :.,-|") for line in text.splitlines()]
@@ -585,7 +776,13 @@ def _extract_address(text: str) -> str | None:
         r"noida|gurgaon|gurugram|ghaziabad|faridabad|"
         r"halol|godhra|pratappura|gujarat)\b"
     )
-    for line in lines:
+    city_continuation_pattern = re.compile(
+        r"(?i)^(?:new\s+)?(?:delhi|mumbai|kolkata|chennai|bangalore|"
+        r"bengaluru|noida|gurgaon|gurugram|ghaziabad|faridabad)\b"
+        r"(?:\s*[-,]\s*(?:[A-Z]{2}[-\s]?)?[1-8]\d{5})?"
+        r"(?:\s*,?\s*india)?$"
+    )
+    for line_index, line in enumerate(lines):
         if len(line) < 10 or meta_exclude.search(line):
             continue
         if pin_pattern.search(line) or addr_kw_pattern.search(line):
@@ -609,7 +806,17 @@ def _extract_address(text: str) -> str | None:
                 cleaned = cleaned[address_start.start():].strip(" :.,-")
 
             if len(cleaned) >= 5:
-                return cleaned[:120].strip(" :.,-")
+                address_parts = [cleaned[:120].strip(" :.,-")]
+                for continuation in lines[line_index + 1:line_index + 3]:
+                    if (
+                        not continuation
+                        or stop_block.search(continuation)
+                        or meta_exclude.search(continuation)
+                        or not city_continuation_pattern.fullmatch(continuation)
+                    ):
+                        break
+                    address_parts.append(continuation.strip(" :.,-|"))
+                return ", ".join(address_parts)[:300].strip(" :.,-")
     return None
 
 
@@ -622,7 +829,8 @@ def _extract_consumer_care(text: str) -> str | None:
 
     care_label = re.compile(
         r"(?i)consumer\s*care|customer\s*care|"
-        r"consumer\s*complaint|customer\s*service|helpline"
+        r"consumer\s*complaint|customer\s*service|"
+        r"consumer\s*service\s*manager|helpline"
     )
     email_pattern = re.compile(
         r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
@@ -638,7 +846,63 @@ def _extract_consumer_care(text: str) -> str | None:
 
     label_match = care_label.search(text)
     if label_match:
-        contact_text = text[label_match.start():label_match.start() + 400]
+        contact_start = label_match.start()
+        lines = text.splitlines()
+        label_line_index = text[:contact_start].count("\n")
+        email_line_index = None
+
+        def is_standalone_email_line(line: str) -> bool:
+            email_match = email_pattern.search(line)
+            if not email_match:
+                return False
+            prefix = line[:email_match.start()].strip()
+            suffix = line[email_match.end():].strip()
+            return not suffix and (
+                not prefix
+                or re.fullmatch(r"(?i)e-?mail\s*[:.-]?", prefix)
+                is not None
+            )
+
+        if 0 <= label_line_index < len(lines):
+            if (
+                label_line_index > 0
+                and is_standalone_email_line(lines[label_line_index - 1])
+            ):
+                email_line_index = label_line_index - 1
+            elif (
+                label_line_index > 1
+                and not lines[label_line_index - 1].strip()
+                and is_standalone_email_line(lines[label_line_index - 2])
+            ):
+                email_line_index = label_line_index - 2
+            elif (
+                label_line_index > 1
+                and re.search(
+                    r"(?i)\b(?:contact|call|phone|telephone|helpline|"
+                    r"toll[\s-]*free|customer|consumer)\b",
+                    lines[label_line_index - 1],
+                )
+                and is_standalone_email_line(lines[label_line_index - 2])
+            ):
+                email_line_index = label_line_index - 2
+
+        if email_line_index is not None:
+            contact_start = sum(
+                len(line) + 1
+                for line in lines[:email_line_index]
+            )
+
+        contact_text = text[contact_start:contact_start + 400]
+        section_end = re.search(
+            r"(?i)\b(?:brand\s*owned\s*by|marketed\s*by|"
+            r"batch(?:\s*(?:no|number))?|"
+            r"net[\s.]*(?:quantity|weight|content|qty|wt)|"
+            r"mrp|pkd|mfg|mfd|expiry|use\s*(?:before|by)|useby|"
+            r"fssai|ingredients|nutrition|country\s+of\s+origin)\b",
+            contact_text,
+        )
+        if section_end:
+            contact_text = contact_text[:section_end.start()]
         email_match = email_pattern.search(contact_text)
         phone_match = phone_pattern.search(contact_text)
         values = []
@@ -649,12 +913,42 @@ def _extract_consumer_care(text: str) -> str | None:
         if values:
             return " | ".join(dict.fromkeys(values))
 
-    # Keep legacy behavior for generic Email:/Phone: text: prefer email.
+        preceding_text = text[max(0, label_match.start() - 200):label_match.start()]
+        preceding_phone = phone_pattern.search(preceding_text)
+        if preceding_phone and re.search(
+            r"(?i)\b(?:call|phone|telephone|helpline|contact)\b",
+            preceding_text[:preceding_phone.start()],
+        ):
+            return preceding_phone.group(0).strip()
+        return None
+
+    # Keep explicit generic Email:/Phone: contacts without collecting bare values.
     email_match = email_pattern.search(text)
     if email_match:
-        return email_match.group(0)
+        email_context = text[
+            max(0, email_match.start() - 60):
+            min(len(text), email_match.end() + 60)
+        ]
+        if re.search(
+            r"(?i)\b(?:e-?mail|contact|consumer\s*care|customer\s*care|"
+            r"customer\s*service|helpline|write\s+to)\b",
+            email_context,
+        ):
+            return email_match.group(0)
+
     phone_match = phone_pattern.search(text)
-    return phone_match.group(0).strip() if phone_match else None
+    if phone_match:
+        phone_context = text[
+            max(0, phone_match.start() - 80):
+            min(len(text), phone_match.end() + 80)
+        ]
+        if re.search(
+            r"(?i)\b(?:call|phone|telephone|contact|helpline|"
+            r"toll[\s-]*free|customer\s*care)\b",
+            phone_context,
+        ):
+            return phone_match.group(0).strip()
+    return None
 
 
 # -------------------------------------------------------------------
@@ -691,7 +985,7 @@ def _extract_country(text: str) -> str | None:
 
 
 def _extract_product_name(text: str) -> str | None:
-    """Extract a labelled name, or a product title introduced by 'Use'."""
+    """Extract a labelled name or a clearly paired brand and product type."""
 
     labelled = _extract_label_value(
         text,
@@ -716,6 +1010,54 @@ def _extract_product_name(text: str) -> str | None:
         candidate = re.sub(r"\s+", " ", use_match.group(1)).strip(" '\"“”.,-")
         if len(candidate.split()) >= 2:
             return candidate
+
+    title_noise_pattern = re.compile(
+        r"(?i)^(?:nutritional\s*inform(?:ation)?|per|"
+        r"serve(?:\s*%|[,.:])?|trans|contribution|fat|free|to\s+rda|"
+        r"\d+(?:\.\d+)?\s*(?:g|mg|mcg|µg|kg|ml|l|kcal|%)?\)?|"
+        r"(?:energy|protein|carbohydrate|sugar|sodium)"
+        r"(?:\s*\([^)]*\))?)$"
+    )
+    brand_pattern = re.compile(r"^[A-Za-z][A-Za-z0-9&'’-]{1,29}$")
+    descriptor_pattern = re.compile(
+        r"^[A-Z][A-Z0-9&'’/-]*(?:\s+[A-Z][A-Z0-9&'’/-]*){1,3}$"
+    )
+    product_type_pattern = re.compile(
+        r"(?i)\b(?:puffs?|snacks?|chips?|biscuits?|cookies?|namkeen|"
+        r"noodles?|cereal|masala|chutney|juice|milk)\b"
+    )
+    promotional_slogan_pattern = re.compile(
+        r"(?i)^(?:bring\s+home\b|"
+        r"get\s+(?:your|the)\b|"
+        r"(?:enjoy|taste|try)\s+(?:the|our)\b|"
+        r"(?:discover|experience)\s+(?:the|our)\b|made\s+for\b)"
+    )
+    lines = [line.strip() for line in text.splitlines()[:20]]
+    for brand_index, brand in enumerate(lines):
+        if (
+            not brand_pattern.fullmatch(brand)
+            or not any(character.islower() for character in brand)
+            or title_noise_pattern.fullmatch(brand)
+        ):
+            continue
+
+        for descriptor_index in range(
+            brand_index + 1,
+            min(brand_index + 9, len(lines)),
+        ):
+            descriptor = lines[descriptor_index]
+            if not descriptor:
+                continue
+            if title_noise_pattern.fullmatch(descriptor):
+                continue
+            if (
+                descriptor_pattern.fullmatch(descriptor)
+                and product_type_pattern.search(descriptor)
+                and not promotional_slogan_pattern.match(descriptor)
+            ):
+                return f"{brand} {descriptor}"
+            break
+
     return None
 
 

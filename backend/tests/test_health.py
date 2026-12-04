@@ -11,6 +11,16 @@ def test_health_ok(client):
     body = response.json()
     assert body["status"] == "ok"
     assert body["database"] == "ok"
+    assert body["max_upload_size_mb"] > 0
+
+
+def test_health_reports_the_configured_upload_limit(client, configure_settings):
+    configure_settings(max_upload_size_mb=7)
+
+    response = client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json()["max_upload_size_mb"] == 7
 
 
 def test_health_reports_database_failure():

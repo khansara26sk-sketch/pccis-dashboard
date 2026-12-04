@@ -16,7 +16,10 @@ import {
 
 import EmptyState from '../components/common/EmptyState';
 import RuleResultCard from '../components/inspection/RuleResultCard';
+import { useAuth } from '../context/AuthContext';
 import { getApiErrorMessage } from '../services/apiError';
+import { fetchInspectionById } from '../services/inspectionService';
+import { submitInspectionForReview } from '../services/reviewService';
 import {
   fetchComplianceResults,
   isComplianceResultsNotFound,
@@ -123,6 +126,7 @@ function OverallStatus({ status }) {
 }
 
 export default function ComplianceResults() {
+  const { user } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const isDemoMode = searchParams.get('demo') === 'true';
@@ -163,6 +167,9 @@ export default function ComplianceResults() {
   const [isRunning, setIsRunning] = useState(false);
   const [runError, setRunError] = useState(null);
   const [runRetryAction, setRunRetryAction] = useState('run');
+  const [inspection, setInspection] = useState(null);
+  const [isSubmittingForReview, setIsSubmittingForReview] = useState(false);
+  const [submissionError, setSubmissionError] = useState(null);
   const runLockRef = useRef(false);
 
   const isResultsLoading =
@@ -172,6 +179,40 @@ export default function ComplianceResults() {
     results?.inspection_id === inspectionId ? results : null;
   const currentLoadError =
     settledInspectionId === inspectionId ? loadError : null;
+  const canSubmitForReview =
+    ['Inspector', 'Admin'].includes(user?.role) &&
+    inspection?.id === inspectionId &&
+    inspection?.status === 'analyzed' &&
+    inspection?.review_status === 'not_reviewed';
+  const canRunCompliance =
+    ['Inspector', 'Admin'].includes(user?.role) &&
+    inspection?.id === inspectionId &&
+    inspection?.review_status === 'not_reviewed';
+
+  useEffect(() => {
+    let active = true;
+    if (!inspectionId || isDemoMode) {
+      return () => {
+        active = false;
+      };
+    }
+
+    fetchInspectionById(inspectionId)
+      .then((response) => {
+        if (active) setInspection(response.data);
+      })
+      .catch((error) => {
+        if (active) {
+          setSubmissionError(
+            getApiErrorMessage(error, 'load inspection workflow status')
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [inspectionId, isDemoMode]);
 
   const handleLoadError = useCallback((error) => {
     setResults(null);
@@ -248,6 +289,14 @@ export default function ComplianceResults() {
       runCompleted = true;
       const refreshedResults = await fetchComplianceResults(inspectionId);
       setResults(refreshedResults);
+      try {
+        const inspectionResponse = await fetchInspectionById(inspectionId);
+        setInspection(inspectionResponse.data);
+      } catch (error) {
+        setSubmissionError(
+          getApiErrorMessage(error, 'refresh inspection workflow status')
+        );
+      }
     } catch (error) {
       const resource = runCompleted
         ? 'reload saved compliance results'
@@ -264,6 +313,22 @@ export default function ComplianceResults() {
       setIsRunning(false);
     }
   }, [inspectionId, isResultsLoading]);
+
+  const handleSubmitForReview = async () => {
+    if (!inspectionId || isSubmittingForReview) return;
+    setIsSubmittingForReview(true);
+    setSubmissionError(null);
+    try {
+      const submittedInspection = await submitInspectionForReview(inspectionId);
+      setInspection(submittedInspection);
+    } catch (error) {
+      setSubmissionError(
+        getApiErrorMessage(error, 'submit the inspection for officer review')
+      );
+    } finally {
+      setIsSubmittingForReview(false);
+    }
+  };
 
   const retryRunAction = useCallback(() => {
     setRunError(null);
@@ -295,7 +360,7 @@ export default function ComplianceResults() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {!isDemoMode && inspectionId && (
+          {!isDemoMode && inspectionId && canRunCompliance && (
             <button
               type="button"
               onClick={handleRunCompliance}
@@ -316,6 +381,16 @@ export default function ComplianceResults() {
                   : 'Run compliance checks'}
             </button>
           )}
+          {canSubmitForReview && currentResults && (
+            <button
+              type="button"
+              onClick={handleSubmitForReview}
+              disabled={isSubmittingForReview || isRunning}
+              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-[#15803D] px-3.5 py-2.5 text-xs font-semibold text-[#15803D] disabled:opacity-50 dark:text-[#4ADE80]"
+            >
+              {isSubmittingForReview ? 'Submitting…' : 'Submit for Officer Review'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => navigate(ocrResultsUrl)}
@@ -326,6 +401,12 @@ export default function ComplianceResults() {
           </button>
         </div>
       </header>
+
+      {submissionError && (
+        <div className="rounded-xl border border-amber-500/20 bg-amber-50 p-4 text-xs text-amber-800 dark:bg-amber-950/20 dark:text-amber-200">
+          {submissionError}
+        </div>
+      )}
 
       {isDemoMode ? (
         <>

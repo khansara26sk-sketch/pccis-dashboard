@@ -68,22 +68,14 @@ def get_structured_fields(
         name: "not_detected" for name in field_names
     }
 
-    # Do not return stale values if OCR is pending or failed.
+    query = select(ExtractedField).where(
+        ExtractedField.evidence_id == evidence.id,
+        ExtractedField.field_name.in_(field_names),
+    )
     if evidence.ocr_status != OCRStatus.COMPLETED:
-        return {
-            "evidence_id": evidence.id,
-            "inspection_id": evidence.inspection_id,
-            "status": evidence.ocr_status,
-            "fields": fields,
-            "field_statuses": field_statuses,
-        }
+        query = query.where(ExtractedField.manually_corrected.is_(True))
 
-    records = db.scalars(
-        select(ExtractedField).where(
-            ExtractedField.evidence_id == evidence.id,
-            ExtractedField.field_name.in_(field_names),
-        )
-    ).all()
+    records = db.scalars(query).all()
 
     field_confidences = {name: None for name in field_names}
 
@@ -94,12 +86,11 @@ def get_structured_fields(
         fields[name] = value
         field_confidences[name] = record.confidence
 
-        if record.manually_corrected:
-            field_statuses[name] = (
-                "verified" if value else "not_detected"
-            )
-        else:
-            field_statuses[name] = get_field_status(name, value)
+        field_statuses[name] = get_field_status(
+            name,
+            value,
+            manually_corrected=record.manually_corrected,
+        )
 
     return {
         "evidence_id": evidence.id,

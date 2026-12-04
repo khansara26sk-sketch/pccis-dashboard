@@ -93,6 +93,7 @@ def test_manufacturer_label_variations():
         ("Mfd. by: ABC Foods Pvt Ltd", "ABC Foods Pvt Ltd"),
         ("Mfg. by: XYZ Industries", "XYZ Industries"),
         ("Manufactured by: Sample Company", "Sample Company"),
+        ("Manufacturer: Example Foods Limited", "Example Foods Limited"),
     ]
 
     for text, expected_manufacturer in test_cases:
@@ -225,32 +226,38 @@ def test_only_pkd_does_not_populate_manufacturing_date():
 def test_only_mfg_date_populates_manufacturing_date():
     """Verify that explicit manufacturing labels populate manufacturing_date."""
     test_cases = [
-        ("Mfg Date: 29-7-20", "29-7-20"),
-        ("Manufacturing Date: 12/05/2026", "12/05/2026"),
-        ("Date of Manufacture: 10/06/2026", "10/06/2026"),
-        ("Date of Mfg: 10/06/2026", "10/06/2026"),
-        ("Mfd Date: 01/2025", "01/2025"),
+        ("Mfg Date: 29-7-20", "29-7-20", "extracted"),
+        ("Manufacturing Date: 12/05/2026", "12/05/2026", "extracted"),
+        ("Date of Manufacture: 10/06/2026", "10/06/2026", "extracted"),
+        ("Date of Mfg: 10/06/2026", "10/06/2026", "extracted"),
+        ("Mfd Date: 01/2025", "01/2025", "needs_review"),
     ]
-    for text, expected in test_cases:
+    for text, expected, expected_status in test_cases:
         result = extract_product_fields(text)
         assert result.manufacturing_date == expected
-        assert get_field_status("manufacturing_date", result.manufacturing_date) == "extracted"
+        assert (
+            get_field_status("manufacturing_date", result.manufacturing_date)
+            == expected_status
+        )
 
 
 def test_existing_expiry_date_extraction():
     """Verify that expiry date is extracted from explicit expiry labels without affecting mfg date."""
     test_cases = [
-        ("Expiry Date: 12/05/2027", "12/05/2027"),
-        ("Expiration Date: 01/2028", "01/2028"),
-        ("Date of Expiry: 15/08/2026", "15/08/2026"),
-        ("Best Before: 10/2026", "10/2026"),
-        ("Useby: 12/2027", "12/2027"),
+        ("Expiry Date: 12/05/2027", "12/05/2027", "extracted"),
+        ("Expiration Date: 01/2028", "01/2028", "needs_review"),
+        ("Date of Expiry: 15/08/2026", "15/08/2026", "extracted"),
+        ("Best Before: 10/2026", "10/2026", "needs_review"),
+        ("Useby: 12/2027", "12/2027", "needs_review"),
     ]
-    for text, expected in test_cases:
+    for text, expected, expected_status in test_cases:
         result = extract_product_fields(text)
         assert result.expiry_date == expected
         assert result.manufacturing_date is None
-        assert get_field_status("expiry_date", result.expiry_date) == "extracted"
+        assert (
+            get_field_status("expiry_date", result.expiry_date)
+            == expected_status
+        )
 
 
 def test_ambiguous_manufacturing_date_candidate_retained_with_needs_review():
@@ -413,6 +420,386 @@ def test_consumer_care_extraction():
     text2 = "For complaints call at +91-11-47006709 or write to customer care"
     res2 = extract_product_fields(text2)
     assert res2.consumer_care == "+91-11-47006709"
+
+
+def test_unlabelled_product_name_joins_brand_and_product_type_lines():
+    text = """natkhat
+Serve,
+Serve %
+100g)
+TRANS
+Contribution
+20g)
+FAT
+WHEAT PUFFS"""
+
+    result = extract_product_fields(text)
+
+    assert result.product_name == "natkhat WHEAT PUFFS"
+    assert get_field_status("product_name", result.product_name) == "extracted"
+
+
+def test_unlabelled_product_name_rejects_nutrition_ingredients_and_slogans():
+    unrelated_texts = [
+        "NUTRITIONAL INFORMATION\nPER SERVE\nENERGY VALUE",
+        "brand\nINGREDIENTS\nSUGAR, WHEAT",
+        "brand\nGOOD TASTE",
+        "brand\nBRING HOME THE PUFFS",
+        "brand\nGET YOUR PUFFS",
+        "brand\nENJOY THE PUFFS",
+    ]
+
+    for text in unrelated_texts:
+        result = extract_product_fields(text)
+        assert result.product_name is None
+        assert get_field_status("product_name", result.product_name) == "not_detected"
+
+
+def test_unlabelled_product_name_keeps_natkhat_and_rejects_clear_cta():
+    positive = extract_product_fields("natkhat\nWHEAT PUFFS")
+    assert positive.product_name == "natkhat WHEAT PUFFS"
+    assert get_field_status("product_name", positive.product_name) == "extracted"
+
+    for text in (
+        "natkhat\nBRING HOME THE PUFFS",
+        "natkhat\nGET YOUR PUFFS",
+        "natkhat\nENJOY THE PUFFS",
+    ):
+        result = extract_product_fields(text)
+        assert result.product_name is None
+        assert get_field_status("product_name", result.product_name) == "not_detected"
+
+
+def test_labelled_product_name_and_use_title_patterns_are_preserved():
+    labelled = extract_product_fields("Product Name: GET YOUR PUFFS")
+    assert labelled.product_name == "GET YOUR PUFFS"
+    assert get_field_status("product_name", labelled.product_name) == "extracted"
+
+    use_title = extract_product_fields("Use 'Golden Crunch Wheat Puffs'")
+    assert use_title.product_name == "Golden Crunch Wheat Puffs"
+    assert get_field_status("product_name", use_title.product_name) == "extracted"
+
+
+def test_marketer_and_brand_owner_are_not_manufacturers():
+    for text in (
+        "Marketed By: DFM Foods Limited",
+        "Marketed By:\nDFM Foods Limited",
+        "Marketed\nBy:\nDFM Foods Limited",
+        "Marketed By\n:\nDFM Foods Limited",
+        "Marketed.\nBy-\nDFM Foods Limited",
+        "Brand Owned By: DFM Foods Limited",
+        "Brand Owned By:\nDFM Foods Limited",
+        "Brand\nOwned By:\nDFM Foods Limited",
+        "Brand Owned\nBy:\nDFM Foods Limited",
+        "Brand Owned.\nBy:\nDFM Foods Limited",
+    ):
+        result = extract_product_fields(text)
+        assert result.manufacturer is None
+
+
+def test_marketer_label_does_not_suppress_later_explicit_manufacturer():
+    text = (
+        "Marketed:\nBy:\nDFM Foods Limited\n"
+        "Manufactured By: Prime Snacks Private Limited"
+    )
+
+    result = extract_product_fields(text)
+
+    assert result.manufacturer == "Prime Snacks Private Limited"
+    assert get_field_status("manufacturer", result.manufacturer) == "extracted"
+
+
+def test_t65_real_image_evidence_does_not_extract_marketer_as_manufacturer():
+    text = """Marketed By: DFM Foods Limited
+149, First Floor, Kilokari, Ring Road, Ashram,
+New Delhi-110014
+For feedback/complaint, write to:
+Consumer Service Manager,
+DFM Foods Limited, 149, First Floor,
+Email:care@dfmfoods.com
+Or Cail us at: 1800110020
+Brand Owned By: DFM Foods Limited
+149, First Floor, Kilokari, Ring Road,
+Ashram, New Delhi-110014
+BATCH NO.
+AZH 305
+PKD.
+28/10/28
+25/02/27
+USE BY."""
+
+    result = extract_product_fields(text)
+
+    assert result.manufacturer is None
+    assert get_field_status("manufacturer", result.manufacturer) == "not_detected"
+    assert result.expiry_date == "25/02/27"
+    assert get_field_status("expiry_date", result.expiry_date) == "extracted"
+    assert result.manufacturing_date is None
+
+
+def test_use_by_rejects_a_date_explicitly_associated_with_another_date_label():
+    test_cases = (
+        ("PKD.", None),
+        ("MFG Date:", "25/02/27"),
+        ("MFD:", "25/02/27"),
+        ("Manufacturing Date:", "25/02/27"),
+    )
+    for label, expected_manufacturing_date in test_cases:
+        result = extract_product_fields(f"{label}\n25/02/27\nUSE BY.")
+
+        assert result.expiry_date is None
+        assert result.manufacturing_date == expected_manufacturing_date
+
+
+def test_use_by_accepts_an_unambiguously_preceding_date_after_pkd_date():
+    text = "PKD.\n28/10/28\n25/02/27\nUSE BY."
+
+    result = extract_product_fields(text)
+
+    assert result.expiry_date == "25/02/27"
+    assert get_field_status("expiry_date", result.expiry_date) == "extracted"
+    assert result.manufacturing_date is None
+
+
+def test_use_by_accepts_a_date_when_pkd_date_is_elsewhere():
+    text = (
+        "PKD.\n28/10/28\nPackaging details\n"
+        "Other product information\nMore text\n25/02/27\nUSE BY."
+    )
+
+    result = extract_product_fields(text)
+
+    assert result.expiry_date == "25/02/27"
+    assert get_field_status("expiry_date", result.expiry_date) == "extracted"
+    assert result.manufacturing_date is None
+
+
+def test_use_by_does_not_choose_between_multiple_unlabelled_dates():
+    result = extract_product_fields("28/10/28\n25/02/27\nUSE BY.")
+
+    assert result.expiry_date is None
+
+
+def test_use_by_does_not_associate_a_date_across_unrelated_text():
+    result = extract_product_fields(
+        "25/02/27\nBatch details follow\nUSE BY."
+    )
+
+    assert result.expiry_date is None
+
+
+def test_use_by_preceding_partial_date_remains_needs_review():
+    result = extract_product_fields("10/2027\nUSE BY.")
+
+    assert result.expiry_date == "10/2027"
+    assert get_field_status("expiry_date", result.expiry_date) == "needs_review"
+
+
+def test_use_by_preceding_invalid_date_remains_needs_review():
+    result = extract_product_fields("31/02/2027\nUSE BY.")
+
+    assert result.expiry_date == "31/02/2027"
+    assert get_field_status("expiry_date", result.expiry_date) == "needs_review"
+
+
+def test_use_by_rejects_date_after_intervening_line_from_pkd_context():
+    for label in ("PKD.", "MFG.", "MFD."):
+        text = f"{label}\nOCR NOTE\n25/02/27\nUSE BY."
+        result = extract_product_fields(text)
+
+        assert result.expiry_date is None
+        assert get_field_status("expiry_date", result.expiry_date) == "not_detected"
+        if label == "PKD.":
+            assert result.manufacturing_date is None
+        else:
+            assert result.manufacturing_date == "25/02/27"
+            assert get_field_status(
+                "manufacturing_date",
+                result.manufacturing_date,
+            ) == "extracted"
+
+
+def test_use_by_accepts_reversed_date_with_distinct_pkd_date():
+    text = "PKD.\n28/10/28\n25/02/27\nUSE BY."
+    result = extract_product_fields(text)
+
+    assert result.expiry_date == "25/02/27"
+    assert get_field_status("expiry_date", result.expiry_date) == "extracted"
+    assert result.manufacturing_date is None
+
+
+def test_use_by_supports_both_date_orders():
+    reversed_text = "25/02/27\nUSE BY."
+    forward_text = "USE BY: 25/02/27"
+
+    reversed_result = extract_product_fields(reversed_text)
+    forward_result = extract_product_fields(forward_text)
+
+    assert reversed_result.expiry_date == "25/02/27"
+    assert get_field_status(
+        "expiry_date",
+        reversed_result.expiry_date,
+    ) == "extracted"
+    assert forward_result.expiry_date == "25/02/27"
+    assert get_field_status(
+        "expiry_date",
+        forward_result.expiry_date,
+    ) == "extracted"
+
+
+def test_use_by_unrelated_label_outside_bounded_window_is_not_context():
+    text = "PKD.\nPackaging details\nMore unrelated text\n25/02/27\nUSE BY."
+    result = extract_product_fields(text)
+
+    assert result.expiry_date == "25/02/27"
+    assert get_field_status("expiry_date", result.expiry_date) == "extracted"
+
+
+def test_address_includes_bounded_city_and_pin_continuation():
+    text = """Marketed By: DFM Foods Limited
+149, First Floor, Kilokari, Ring Road, Ashram,
+New Delhi-110014
+Ingredients: wheat flour and sugar"""
+
+    result = extract_product_fields(text)
+
+    assert result.address == (
+        "149, First Floor, Kilokari, Ring Road, Ashram, New Delhi-110014"
+    )
+    assert "Ingredients" not in result.address
+    assert result.manufacturer is None
+
+
+def test_address_does_not_append_sku_with_pin_shaped_number():
+    text = (
+        "149, First Floor, Kilokari, Ring Road, Ashram,\n"
+        "SKU: 123456"
+    )
+
+    result = extract_product_fields(text)
+
+    assert result.address == (
+        "149, First Floor, Kilokari, Ring Road, Ashram"
+    )
+
+
+def test_address_does_not_append_bare_six_digit_packaging_code():
+    text = (
+        "149, First Floor, Kilokari, Ring Road, Ashram,\n"
+        "110014"
+    )
+
+    result = extract_product_fields(text)
+
+    assert result.address == (
+        "149, First Floor, Kilokari, Ring Road, Ashram"
+    )
+    assert get_field_status("address", result.address) == "extracted"
+
+
+def test_consumer_care_retains_email_and_phone_only_within_care_section():
+    email_only = extract_product_fields(
+        "Consumer Care: care@dfmfoods.com\nBrand Owned By: DFM Foods Limited"
+    )
+    phone_only = extract_product_fields(
+        "Consumer Care: call 1800110020\nBrand Owned By: DFM Foods Limited"
+    )
+    both = extract_product_fields(
+        "Consumer Service Manager\ncare@dfmfoods.com\n1800110020\n"
+        "Brand Owned By: DFM Foods Limited"
+    )
+    unrelated_numbers = extract_product_fields(
+        "Consumer Care: care@dfmfoods.com\n"
+        "FSSAI Lic No: 12345678901234\n"
+        "Batch No: 1800110020\nMRP: 50"
+    )
+
+    assert email_only.consumer_care == "care@dfmfoods.com"
+    assert phone_only.consumer_care == "1800110020"
+    assert both.consumer_care == "1800110020 | care@dfmfoods.com"
+    assert unrelated_numbers.consumer_care == "care@dfmfoods.com"
+
+
+def test_consumer_care_retains_email_before_service_manager_label():
+    result = extract_product_fields(
+        "care@dfmfoods.com\n"
+        "Consumer Service Manager\n"
+        "1800110020"
+    )
+
+    assert result.consumer_care == "1800110020 | care@dfmfoods.com"
+
+
+def test_consumer_care_accepts_email_separated_by_blank_line():
+    result = extract_product_fields(
+        "care@dfmfoods.com\n"
+        "\n"
+        "Consumer Care\n"
+        "1800110020"
+    )
+
+    assert result.consumer_care == "1800110020 | care@dfmfoods.com"
+    assert get_field_status("consumer_care", result.consumer_care) == "extracted"
+
+
+def test_consumer_care_accepts_email_separated_by_related_contact_line():
+    result = extract_product_fields(
+        "care@dfmfoods.com\n"
+        "Customer Care Contact\n"
+        "Consumer Care\n"
+        "1800110020"
+    )
+
+    assert result.consumer_care == "1800110020 | care@dfmfoods.com"
+    assert get_field_status("consumer_care", result.consumer_care) == "extracted"
+
+
+def test_consumer_care_rejects_unrelated_email_farther_away():
+    result = extract_product_fields(
+        "vendor@dfmfoods.com\n"
+        "Ingredients: wheat flour\n"
+        "Packaging details\n"
+        "Consumer Care\n"
+        "1800110020"
+    )
+
+    assert result.consumer_care == "1800110020"
+    assert get_field_status("consumer_care", result.consumer_care) == "extracted"
+
+
+def test_consumer_care_rejects_unlabelled_contact_values_from_other_sections():
+    result = extract_product_fields(
+        "Ingredients: wheat flour\n"
+        "care@dfmfoods.com\n"
+        "1800110020"
+    )
+
+    assert result.consumer_care is None
+
+
+def test_consumer_care_boundaries_are_tested_independently():
+    boundaries = (
+        "FSSAI Lic No: 1800110020",
+        "Batch No: 1800110020",
+        "MRP: 1800110020",
+        "Nutrition Information\n1800110020",
+    )
+
+    for boundary in boundaries:
+        unrelated = extract_product_fields(
+            f"Consumer Care:\n{boundary}"
+        )
+        valid_before_boundary = extract_product_fields(
+            f"Consumer Care: 1800110020\n{boundary}"
+        )
+
+        assert unrelated.consumer_care is None
+        assert valid_before_boundary.consumer_care == "1800110020"
+
+    fssai_number = extract_product_fields(
+        "Consumer Care:\nFSSAI Lic No: 12345678901234"
+    )
+    assert fssai_number.consumer_care is None
 
 
 def test_field_specific_confidences():

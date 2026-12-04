@@ -1,14 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import {
   FileText,
   Download,
   Printer,
   Calendar,
-  Filter,
   AlertTriangle,
   Clock,
-  CheckCircle2,
   Scale,
   PlusCircle,
   WifiOff,
@@ -18,7 +16,6 @@ import {
 import StatCard from '../components/common/StatCard';
 import ActivityLineChart from '../components/charts/ActivityLineChart';
 import ComplianceDonutChart from '../components/charts/ComplianceDonutChart';
-import CategoryBarChart from '../components/charts/CategoryBarChart';
 import { fetchReportsData } from '../services/dashboardService';
 import { printDocument, exportToCSV } from '../utils/exportUtils';
 import { useToast } from '../context/ToastContext';
@@ -43,16 +40,15 @@ export default function Reports() {
   const [reportLoading, setReportLoading] = useState(false);
   const [reportError, setReportError] = useState('');
 
-  // Filters
+  // Reporting period
   const [dateRange, setDateRange] = useState('Last 30 Days');
-  const [categoryFilter, setCategoryFilter] = useState('All');
 
-  const loadReports = async () => {
+  const loadReports = useCallback(async () => {
     setIsLoading(true);
     setIsOffline(false);
     setErrorMessage(null);
     try {
-      const res = await fetchReportsData({ range: dateRange, category: categoryFilter });
+      const res = await fetchReportsData({ range: dateRange });
       setReportData(res.data);
     } catch (err) {
       console.warn('[Reports] API query failed:', err.message);
@@ -67,11 +63,11 @@ export default function Reports() {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [dateRange]);
 
   useEffect(() => {
     loadReports();
-  }, [dateRange, categoryFilter]);
+  }, [loadReports]);
 
   const handleExportCSV = () => {
     if (!reportData || !reportData.trends || reportData.trends.length === 0) {
@@ -84,11 +80,10 @@ export default function Reports() {
     }
     const exportRows = reportData.trends.map((t) => ({
       Date: t.date,
-      TotalInspections: t.inspections,
-      CompliantCount: t.compliant,
-      IssuesFlagged: t.issues,
+      Screenings: t.inspections,
+      PotentialIssues: t.issues,
     }));
-    exportToCSV(exportRows, `PCCIS-Compliance-Report-${dateRange.replace(/\s+/g, '_')}.csv`);
+    exportToCSV(exportRows, `PCCIS-Screening-Report-${dateRange.replace(/\s+/g, '_')}.csv`);
     addToast({
       title: 'Report Downloaded',
       message: 'Compliance metrics exported to CSV successfully.',
@@ -166,7 +161,15 @@ const handleDownloadInspectionPDF = async () => {
     window.URL.revokeObjectURL(url);
   } catch (error) {
     console.error('PDF download failed:', error);
-    setReportError('Unable to download the inspection PDF.');
+    const status =
+      error?.status ??
+      error?.originalError?.response?.status ??
+      error?.response?.status;
+    setReportError(
+      status === 503
+        ? 'Server-side PDF generation is unavailable. Use Print Report to print or save this page.'
+        : error.message || 'Unable to download the inspection PDF.'
+    );
   }
 };
 
@@ -253,10 +256,10 @@ useEffect(() => {
             Regulatory Intelligence
           </span>
           <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-[#17211B] dark:text-[#F0FDF4] font-['Plus_Jakarta_Sans'] mt-0.5">
-            Compliance Inspection Reports & Analytics
+            Inspection Reports & Analytics
           </h2>
           <p className="text-xs sm:text-sm text-[#647067] dark:text-[#A3B3A6] mt-1">
-            Aggregated audit performance, statutory rule violation trends, and legal metrology summaries.
+            Screening activity and saved outcome summaries. These results are not legal determinations.
           </p>
         </div>
 
@@ -267,7 +270,7 @@ useEffect(() => {
             className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-[#E5EDE6] dark:border-[#29382D] text-[#17211B] dark:text-[#F0FDF4] hover:bg-[#F0FDF4] dark:hover:bg-[#173D26] text-xs font-semibold transition-colors disabled:opacity-40"
           >
             <Printer className="w-3.5 h-3.5 text-[#15803D] dark:text-[#4ADE80]" />
-            <span>Print Report (PDF)</span>
+            <span>Print Report</span>
           </button>
           <button
             onClick={handleExportCSV}
@@ -302,7 +305,7 @@ useEffect(() => {
         </div>
       )}
 
-      {/* Date & Category Filter Bar */}
+      {/* Reporting Period Filter */}
       <div className="bg-white dark:bg-[#19241C] rounded-2xl p-4 border border-[#E5EDE6] dark:border-[#29382D] shadow-[0_2px_8px_rgba(21,128,61,0.03)] flex flex-col sm:flex-row items-center justify-between gap-3">
         <div className="flex items-center gap-2 w-full sm:w-auto">
           <Calendar className="w-4 h-4 text-[#15803D] dark:text-[#4ADE80]" />
@@ -316,26 +319,8 @@ useEffect(() => {
           >
             <option value="Last 7 Days">Last 7 Days</option>
             <option value="Last 30 Days">Last 30 Days</option>
-            <option value="Current Quarter">Current Quarter (Q3 2026)</option>
-            <option value="Year to Date">Year to Date (2026)</option>
-          </select>
-        </div>
-
-        <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-          <Filter className="w-4 h-4 text-[#15803D] dark:text-[#4ADE80]" />
-          <span className="text-xs font-semibold text-[#17211B] dark:text-[#F0FDF4]">
-            Category Scope:
-          </span>
-          <select
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-            className="text-xs p-1.5 px-2.5 rounded-lg border border-[#E5EDE6] dark:border-[#29382D] bg-[#F7FAF7] dark:bg-[#141D17] text-[#17211B] dark:text-[#F0FDF4] focus:outline-none focus:border-[#15803D]"
-          >
-            <option value="All">All Commodity Categories</option>
-            <option value="Food">Packaged Food</option>
-            <option value="Cosmetics">Cosmetics & Toiletries</option>
-            <option value="Electronics">Consumer Electronics</option>
-            <option value="Edible Oil">Edible Oils & Fats</option>
+            <option value="Current Quarter">Current Quarter</option>
+            <option value="Year to Date">Year to Date</option>
           </select>
         </div>
       </div>
@@ -381,30 +366,30 @@ useEffect(() => {
               icon={FileText}
             />
             <StatCard
-              title="Compliance Rate"
-              value={reportData?.summary?.complianceRate || '0%'}
-              trend="From OCR evaluations"
-              trendType="positive"
-              icon={CheckCircle2}
+              title="Compliance determination"
+              value="Not calculated"
+              trend="Human review required"
+              trendType="neutral"
+              icon={Scale}
             />
             <StatCard
-              title="Critical Infractions"
-              value={reportData?.summary?.criticalInfractions ?? 0}
-              trend="Requiring notice"
+              title="Potential Issues"
+              value={reportData?.summary?.potentialIssueCount ?? 0}
+              trend="Screening flags only"
               trendType="negative"
               icon={AlertTriangle}
             />
             <StatCard
               title="Avg Inspection Time"
-              value={reportData?.summary?.avgInspectionTime || '—'}
-              trend="Automated OCR speed"
-              trendType="positive"
+              value={reportData?.summary?.avgInspectionTime || 'Not measured'}
+              trend="No duration data available"
+              trendType="neutral"
               icon={Clock}
             />
             <StatCard
-              title="Notices Issued"
-              value={reportData?.summary?.penaltiesRecommended ?? 0}
-              trend="Pending adjudication"
+              title="Notices issued"
+              value={reportData?.summary?.penaltiesRecommended ?? 'Not recorded'}
+              trend="No notice data available"
               trendType="neutral"
               icon={Scale}
             />
@@ -417,10 +402,10 @@ useEffect(() => {
               <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#E5EDE6] dark:border-[#29382D]">
                 <div>
                   <h3 className="text-sm font-semibold text-[#17211B] dark:text-[#F0FDF4] font-['Plus_Jakarta_Sans']">
-                    Historical Compliance Activity Trend
+                    Screening Activity
                   </h3>
                   <p className="text-xs text-[#647067] dark:text-[#A3B3A6] mt-0.5">
-                    Evaluation results indexed across time intervals
+                    Screenings and potential issues by day
                   </p>
                 </div>
                 <span className="text-xs font-mono text-[#15803D] dark:text-[#4ADE80] font-semibold">{dateRange}</span>
@@ -432,30 +417,16 @@ useEffect(() => {
             <div className="lg:col-span-4 bg-white dark:bg-[#19241C] rounded-2xl p-5 border border-[#E5EDE6] dark:border-[#29382D] shadow-[0_2px_8px_rgba(21,128,61,0.03)]">
               <div className="pb-3 mb-3 border-b border-[#E5EDE6] dark:border-[#29382D]">
                 <h3 className="text-sm font-semibold text-[#17211B] dark:text-[#F0FDF4] font-['Plus_Jakarta_Sans']">
-                  Overall Compliance Ratio
+                  Screening Outcomes
                 </h3>
                 <p className="text-xs text-[#647067] dark:text-[#A3B3A6] mt-0.5">
-                  Aggregated across all verified packaging
+                  Saved outcomes requiring human interpretation
                 </p>
               </div>
               <ComplianceDonutChart data={reportData?.statusBreakdown || []} />
             </div>
           </div>
 
-          {/* Category Breakdown Bar Chart */}
-          <div className="bg-white dark:bg-[#19241C] rounded-2xl p-5 border border-[#E5EDE6] dark:border-[#29382D] shadow-[0_2px_8px_rgba(21,128,61,0.03)]">
-            <div className="flex items-center justify-between pb-3 mb-2 border-b border-[#E5EDE6] dark:border-[#29382D]">
-              <div>
-                <h3 className="text-sm font-semibold text-[#17211B] dark:text-[#F0FDF4] font-['Plus_Jakarta_Sans']">
-                  Commodity Category Infraction Analysis
-                </h3>
-                <p className="text-xs text-[#647067] dark:text-[#A3B3A6] mt-0.5">
-                  Comparative volume of inspected packaging labels vs rule violations by industry sector
-                </p>
-              </div>
-            </div>
-            <CategoryBarChart data={reportData?.categories || []} />
-          </div>
         </>
       )}
     </div>

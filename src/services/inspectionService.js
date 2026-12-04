@@ -26,6 +26,7 @@ export const uploadInspectionEvidence = async (
     `/api/inspections/${inspectionId}/evidence`,
     formData,
     {
+      timeout: 240000,
       onUploadProgress: (progressEvent) => {
         if (onProgress && progressEvent.total) {
           const percent = Math.round(
@@ -62,8 +63,15 @@ export const fetchInspectionsList = async (params = {}) => {
   return {
     success: true,
     data: response.data,
+    totalCount: Number(response.headers['x-total-count'] ?? response.data.length),
   };
 };
+
+export const exportInspectionsList = async (params = {}) =>
+  apiClient.get('/api/inspections', {
+    params: { ...params, format: 'csv' },
+    responseType: 'blob',
+  });
 
 // Get one inspection from the database.
 export const fetchInspectionById = async (id) => {
@@ -85,6 +93,7 @@ export const checkBackendHealth = async () => {
     return {
       online: response.data?.status === 'ok',
       details: response.data,
+      maxUploadSizeMb: response.data?.max_upload_size_mb,
     };
   } catch (err) {
     return {

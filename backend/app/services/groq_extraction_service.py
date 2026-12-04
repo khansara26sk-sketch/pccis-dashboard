@@ -151,7 +151,8 @@ def _field_evidence_is_plausible(
         return any(
             label in evidence_text
             for label in (
-                "manufacturing date", "mfg date", "mfd date",
+                "date of manufacture", "manufacturing date",
+                "mfg date", "mfd date",
                 "manufactured on", "packed on", "packing date",
             )
         )

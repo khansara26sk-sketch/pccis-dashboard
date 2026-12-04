@@ -38,6 +38,23 @@ def _load_inspection(db: Session, user, inspection_id: int):
         ) from None
 
 
+def _load_editable_inspection(db: Session, user, inspection_id: int):
+    try:
+        return inspection_service.get_editable_inspection(
+            db, user, inspection_id
+        )
+    except inspection_service.InspectionNotFound:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            "Inspection not found",
+        ) from None
+    except inspection_service.InspectionLocked:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This inspection is submitted or finalized and cannot be changed.",
+        ) from None
+
+
 @router.get(
     "/rules",
     response_model=list[RuleDefinitionRead],
@@ -70,7 +87,7 @@ def run_inspection_compliance(
     current_user: CurrentUser,
     db: DbSession,
 ) -> dict:
-    inspection = _load_inspection(db, current_user, inspection_id)
+    inspection = _load_editable_inspection(db, current_user, inspection_id)
 
     return run_compliance_checks(
         db,

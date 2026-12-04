@@ -16,6 +16,8 @@ import UploadDropzone from '../components/inspection/UploadDropzone';
 import {
   createInspection,
   uploadInspectionEvidence,
+  fetchInspectionEvidence,
+  checkBackendHealth,
 } from '../services/inspectionService';
 import { useToast } from '../context/ToastContext';
 
@@ -32,6 +34,24 @@ export default function NewInspection() {
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null);
   const [apiError, setApiError] = useState(null);
+  const [maxUploadSizeMb, setMaxUploadSizeMb] = useState(null);
+  const [uploadOutcomeUnknown, setUploadOutcomeUnknown] = useState(false);
+  const [uploadFingerprint, setUploadFingerprint] = useState(null);
+  const [isReconcilingUpload, setIsReconcilingUpload] = useState(false);
+  const [draftCreationUnknown, setDraftCreationUnknown] = useState(false);
+  const [productName, setProductName] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    checkBackendHealth().then((health) => {
+      if (active && Number.isFinite(health.maxUploadSizeMb)) {
+        setMaxUploadSizeMb(health.maxUploadSizeMb);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Clean up preview URLs when the selected image changes or page unmounts.
   useEffect(() => {
@@ -43,45 +63,60 @@ export default function NewInspection() {
   }, [previewUrl]);
 
   const handleFileSelect = (file) => {
-    if (!file) return;
+    if (!file || uploadOutcomeUnknown || draftCreationUnknown) return;
 
     setSelectedFile(file);
     setPreviewUrl(URL.createObjectURL(file));
     setEvidenceData(null);
     setApiError(null);
     setUploadProgress(null);
+    setUploadOutcomeUnknown(false);
+    setUploadFingerprint(null);
   };
 
   const handleClear = () => {
+    if (uploadOutcomeUnknown || draftCreationUnknown) return;
     setSelectedFile(null);
     setPreviewUrl(null);
     setEvidenceData(null);
     setApiError(null);
     setUploadProgress(null);
+    setUploadOutcomeUnknown(false);
+    setUploadFingerprint(null);
 
     // Keep an already-created draft so another image can use it.
   };
 
   const handleStartUpload = async () => {
-    if (!selectedFile || isUploading) return;
+    if (!selectedFile || isUploading || uploadOutcomeUnknown) return;
 
     setIsUploading(true);
     setApiError(null);
     setUploadProgress(0);
+    let draftForUpload = inspectionDraft;
+    let fileSha256 = null;
 
     try {
-      let draft = inspectionDraft;
+      if (globalThis.crypto?.subtle) {
+        const digest = await globalThis.crypto.subtle.digest(
+          'SHA-256',
+          await selectedFile.arrayBuffer()
+        );
+        fileSha256 = Array.from(new Uint8Array(digest))
+          .map((byte) => byte.toString(16).padStart(2, '0'))
+          .join('');
+      }
 
       // Create a database inspection draft only once.
-      if (!draft) {
-        const draftResponse = await createInspection();
-        draft = draftResponse.data;
-        setInspectionDraft(draft);
+      if (!draftForUpload) {
+        const draftResponse = await createInspection(productName.trim() || null);
+        draftForUpload = draftResponse.data;
+        setInspectionDraft(draftForUpload);
       }
 
       // Upload the selected image against the real inspection ID.
       const uploadResponse = await uploadInspectionEvidence(
-        draft.id,
+        draftForUpload.id,
         selectedFile,
         (progress) => {
           setUploadProgress(progress);
@@ -89,14 +124,75 @@ export default function NewInspection() {
       );
 
       setEvidenceData(uploadResponse.data);
+      setUploadOutcomeUnknown(false);
+      setUploadFingerprint(null);
 
       addToast({
         title: 'Image Uploaded Successfully',
-        message: `Evidence has been saved for inspection ${draft.inspection_number}.`,
+        message: `Evidence has been saved for inspection ${draftForUpload.inspection_number}.`,
         type: 'success',
       });
     } catch (err) {
       console.error('Inspection upload error:', err);
+
+      const requestMayHaveCompleted =
+        err?.isNetworkError ||
+        err?.originalError?.code === 'ECONNABORTED' ||
+        err?.originalError?.code === 'ETIMEDOUT';
+
+      if (requestMayHaveCompleted && !draftForUpload) {
+        setDraftCreationUnknown(true);
+        setApiError(
+          'Inspection creation timed out and its outcome is unknown. Check Inspection History before attempting another inspection.'
+        );
+        return;
+      }
+
+      if (requestMayHaveCompleted && draftForUpload) {
+        setInspectionDraft(draftForUpload);
+        setUploadOutcomeUnknown(true);
+      }
+
+      if (requestMayHaveCompleted && draftForUpload && fileSha256) {
+        setUploadFingerprint(fileSha256);
+        setApiError(
+          'The upload response timed out. Checking saved evidence before allowing another upload.'
+        );
+        try {
+          const response = await fetchInspectionEvidence(draftForUpload.id);
+          const items = Array.isArray(response.data) ? response.data : [];
+          const matchingEvidence = items.find(
+            (item) => item.sha256 === fileSha256
+          );
+          if (matchingEvidence) {
+            setEvidenceData(matchingEvidence);
+            setUploadOutcomeUnknown(false);
+            setUploadFingerprint(null);
+            setApiError(null);
+            addToast({
+              title: 'Upload Confirmed',
+              message: 'The saved evidence was found after the upload timed out.',
+              type: 'success',
+            });
+            return;
+          }
+          setApiError(
+            'The upload status is not yet confirmed. Check for saved evidence before retrying.'
+          );
+        } catch {
+          setApiError(
+            'The upload status could not be checked. Do not retry until evidence status can be confirmed.'
+          );
+        }
+        return;
+      }
+
+      if (requestMayHaveCompleted && draftForUpload) {
+        setApiError(
+          'The upload outcome could not be reconciled safely. Check Inspection History before trying again.'
+        );
+        return;
+      }
 
       const errorMessage =
         err.message ||
@@ -114,13 +210,55 @@ export default function NewInspection() {
     }
   };
 
+  const handleCheckUploadStatus = async () => {
+    if (!inspectionDraft || !uploadFingerprint || isReconcilingUpload) return;
+
+    setIsReconcilingUpload(true);
+    try {
+      const response = await fetchInspectionEvidence(inspectionDraft.id);
+      const items = Array.isArray(response.data) ? response.data : [];
+      const matchingEvidence = items.find(
+        (item) => item.sha256 === uploadFingerprint
+      );
+
+      if (matchingEvidence) {
+        setEvidenceData(matchingEvidence);
+        setUploadOutcomeUnknown(false);
+        setUploadFingerprint(null);
+        setApiError(null);
+        addToast({
+          title: 'Upload Confirmed',
+          message: 'The saved evidence was found.',
+          type: 'success',
+        });
+      } else {
+        setUploadOutcomeUnknown(false);
+        setUploadFingerprint(null);
+        setApiError(
+          'No matching saved evidence was found. The upload can now be retried.'
+        );
+      }
+    } catch (err) {
+      setApiError(
+        err.message || 'Evidence status could not be checked. Do not retry yet.'
+      );
+    } finally {
+      setIsReconcilingUpload(false);
+    }
+  };
+
   const handleReset = () => {
+    if (uploadOutcomeUnknown || draftCreationUnknown) return;
     setSelectedFile(null);
     setPreviewUrl(null);
     setInspectionDraft(null);
     setEvidenceData(null);
     setApiError(null);
     setUploadProgress(null);
+    setUploadOutcomeUnknown(false);
+    setUploadFingerprint(null);
+    setProductName('');
+    setDraftCreationUnknown(false);
   };
 
   const formatFileSize = (bytes) => {
@@ -171,7 +309,7 @@ export default function NewInspection() {
           <button
             type="button"
             onClick={handleReset}
-            disabled={isUploading}
+            disabled={isUploading || uploadOutcomeUnknown || draftCreationUnknown}
             className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold text-[#647067] dark:text-[#A3B3A6] hover:bg-[#F0FDF4] dark:hover:bg-[#173D26] border border-[#E5EDE6] dark:border-[#29382D] transition-colors disabled:opacity-50"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -193,8 +331,9 @@ export default function NewInspection() {
             <p>{apiError}</p>
 
             <p className="mt-2 text-xs">
-              Check that the backend is running and that you are logged in.
-              You can retry the upload after resolving the issue.
+              {uploadOutcomeUnknown || draftCreationUnknown
+                ? 'Do not retry while the request outcome is unknown.'
+                : 'Check that the backend is running and that you are logged in. You can retry after resolving the issue.'}
             </p>
           </div>
         </div>
@@ -235,14 +374,69 @@ export default function NewInspection() {
             onFileSelect={handleFileSelect}
             onClear={handleClear}
             uploadProgress={isUploading ? uploadProgress : null}
+            maxFileSizeMb={maxUploadSizeMb}
+            onInvalid={(message) => setApiError(message)}
+            disabled={uploadOutcomeUnknown || draftCreationUnknown}
           />
+
+          <label className="block rounded-xl border border-[#E5EDE6] dark:border-[#29382D] bg-white dark:bg-[#19241C] p-4">
+            <span className="block text-xs font-semibold text-[#17211B] dark:text-[#F0FDF4] mb-2">
+              Product name (optional)
+            </span>
+            <input
+              type="text"
+              maxLength={255}
+              value={productName}
+              onChange={(event) => setProductName(event.target.value)}
+              disabled={Boolean(inspectionDraft) || isUploading || draftCreationUnknown}
+              placeholder="Enter the product name"
+              className="w-full rounded-lg border border-[#E5EDE6] dark:border-[#29382D] bg-[#F7FAF7] dark:bg-[#141D17] px-3 py-2 text-sm text-[#17211B] dark:text-[#F0FDF4] disabled:opacity-60"
+            />
+          </label>
+
+          {uploadOutcomeUnknown && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-50 p-4 text-xs text-amber-900 dark:bg-amber-950/20 dark:text-amber-200">
+              <span>Upload status is unknown; another upload is blocked until checked.</span>
+              {uploadFingerprint ? (
+                <button
+                  type="button"
+                  onClick={handleCheckUploadStatus}
+                  disabled={isReconcilingUpload}
+                  className="shrink-0 rounded-lg border border-amber-600/30 px-3 py-2 font-semibold disabled:opacity-50"
+                >
+                  {isReconcilingUpload ? 'Checking…' : 'Check status'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => navigate('/history')}
+                  className="shrink-0 rounded-lg border border-amber-600/30 px-3 py-2 font-semibold"
+                >
+                  View history
+                </button>
+              )}
+            </div>
+          )}
+
+          {draftCreationUnknown && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-50 p-4 text-xs text-amber-900 dark:bg-amber-950/20 dark:text-amber-200">
+              <span>Inspection creation is unconfirmed. Do not create another until history is checked.</span>
+              <button
+                type="button"
+                onClick={() => navigate('/history')}
+                className="shrink-0 rounded-lg border border-amber-600/30 px-3 py-2 font-semibold"
+              >
+                View history
+              </button>
+            </div>
+          )}
 
           {selectedFile && (
             <div className="flex justify-end pt-2">
               <button
                 type="button"
                 onClick={handleStartUpload}
-                disabled={isUploading}
+                disabled={isUploading || uploadOutcomeUnknown || draftCreationUnknown}
                 className="flex items-center gap-2 px-6 py-3 rounded-xl bg-[#15803D] hover:bg-[#166534] dark:bg-[#22C55E] dark:hover:bg-[#16A34A] text-white dark:text-[#101713] font-semibold text-sm shadow-md shadow-[#15803D]/20 transition-all disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 {isUploading ? (
@@ -478,6 +672,14 @@ export default function NewInspection() {
             >
               <RotateCcw className="w-4 h-4" />
               New Inspection
+            </button>
+
+            <button
+              type="button"
+              onClick={handleClear}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-[#E5EDE6] dark:border-[#29382D] text-xs font-semibold text-[#15803D] dark:text-[#4ADE80] hover:bg-[#F0FDF4] dark:hover:bg-[#173D26]"
+            >
+              Upload another image to this inspection
             </button>
 
             <button

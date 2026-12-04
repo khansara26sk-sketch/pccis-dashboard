@@ -56,7 +56,11 @@ def test_generate_pdf_with_optional_sections_and_disclaimer():
             )
         ],
         extracted_fields=[
-            SimpleNamespace(field_name="net_quantity", extracted_value="200 g")
+            SimpleNamespace(
+                field_name="net_quantity",
+                extracted_value="200 g",
+                status="verified",
+            )
         ],
         compliance_results=[
             SimpleNamespace(rule_id="DECL-004", status="Manual Review")
@@ -73,6 +77,7 @@ def test_generate_pdf_with_optional_sections_and_disclaimer():
         b"label-front.png",
         b"net_quantity",
         b"200 g",
+        b"verified",
         b"DECL-004",
         b"Manual Review",
         b"Label was reviewed.",
@@ -203,11 +208,48 @@ def test_missing_inspection_returns_404(client, create_user, auth_headers):
     [UserRole.SENIOR_OFFICER, UserRole.ADMIN],
 )
 def test_senior_officer_and_admin_can_download_pdf(
-    client, create_user, auth_headers, role
+    client, create_user, auth_headers, db, role
 ):
+    from app.models import (
+        ExtractedField,
+        ImageEvidence,
+        OCRStatus,
+        PreprocessingStatus,
+    )
+
     owner = create_user(email="owner@example.com")
     authorized_user = create_user(email=f"{role.value.lower().replace(' ', '-')}@example.com", role=role)
     inspection = create_inspection(client, owner, auth_headers)
+
+    if role == UserRole.SENIOR_OFFICER:
+        evidence = ImageEvidence(
+            inspection_id=inspection["id"],
+            original_filename="review-label.png",
+            stored_filename="review-label.png",
+            file_path="originals/review-label.png",
+            content_type="image/png",
+            preprocessing_status=PreprocessingStatus.COMPLETED,
+            ocr_status=OCRStatus.COMPLETED,
+        )
+        db.add(evidence)
+        db.flush()
+        db.add(
+            ExtractedField(
+                inspection_id=inspection["id"],
+                evidence_id=evidence.id,
+                field_name="ocr_text",
+                extracted_value="Label text",
+            )
+        )
+        db.commit()
+        assert client.post(
+            f"/api/inspections/{inspection['id']}/compliance/run",
+            headers=auth_headers(owner),
+        ).status_code == 200
+        assert client.post(
+            f"/api/inspections/{inspection['id']}/submit",
+            headers=auth_headers(owner),
+        ).status_code == 200
 
     response = client.get(
         f"/api/inspections/{inspection['id']}/report/pdf",

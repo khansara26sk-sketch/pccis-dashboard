@@ -4,6 +4,7 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 import json
+import math
 import subprocess
 
 import cv2
@@ -39,6 +40,10 @@ class OCRResult:
 
 class OCRProcessingError(Exception):
     """Raised when OCR cannot process an image."""
+
+
+# Bound each Tesseract subprocess so one image variant cannot hang OCR processing.
+TESSERACT_TIMEOUT_SECONDS = 10
 
 
 def _build_ocr_variants(image: Image.Image) -> list[np.ndarray]:
@@ -129,17 +134,22 @@ def _run_paddle_ocr(image_path: Path) -> OCRCandidate:
     if not paddle_python.exists():
         raise OCRProcessingError("PaddleOCR environment not found")
 
-    process = subprocess.run(
-        [
-            str(paddle_python),
-            str(worker_path),
-            str(image_path.resolve()),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
+    try:
+        process = subprocess.run(
+            [
+                str(paddle_python),
+                str(worker_path),
+                str(image_path.resolve()),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OCRProcessingError("PaddleOCR timed out") from exc
+    except OSError as exc:
+        raise OCRProcessingError("PaddleOCR could not be started") from exc
 
     if process.returncode != 0:
         raise OCRProcessingError(
@@ -157,15 +167,32 @@ def _run_paddle_ocr(image_path: Path) -> OCRCandidate:
     if result_line is None:
         raise OCRProcessingError("PaddleOCR returned no result")
 
-    data = json.loads(result_line.split(":", 1)[1])
+    try:
+        data = json.loads(result_line.split(":", 1)[1])
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise OCRProcessingError("PaddleOCR returned malformed result") from exc
+
+    if not isinstance(data, dict):
+        raise OCRProcessingError("PaddleOCR returned malformed result")
+
+    text = data.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise OCRProcessingError("PaddleOCR returned no usable text")
+
+    confidence = data.get("confidence")
+    if confidence is not None:
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            raise OCRProcessingError("PaddleOCR returned malformed confidence")
+        confidence = float(confidence)
+
+        if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
+            raise OCRProcessingError("PaddleOCR returned malformed confidence")
+    else:
+        confidence = None
 
     return OCRCandidate(
-        text=data.get("text", ""),
-        confidence=(
-            float(data["confidence"])
-            if data.get("confidence") is not None
-            else None
-        ),
+        text=text.strip(),
+        confidence=confidence,
     )
 
 
@@ -175,12 +202,26 @@ def _read_candidate(
 ) -> OCRCandidate:
     """Extract text and calculate average word confidence."""
 
-    data = pytesseract.image_to_data(
-        image,
-        lang="eng",
-        config=config,
-        output_type=Output.DICT,
-    )
+    try:
+        data = pytesseract.image_to_data(
+            image,
+            lang="eng",
+            config=config,
+            output_type=Output.DICT,
+            timeout=TESSERACT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OCRProcessingError("Tesseract timed out") from exc
+    except pytesseract.TesseractNotFoundError as exc:
+        raise OCRProcessingError("Tesseract could not be started") from exc
+    except pytesseract.TesseractError as exc:
+        raise OCRProcessingError("Tesseract execution failed") from exc
+    except OSError as exc:
+        raise OCRProcessingError("Tesseract could not be started") from exc
+    except RuntimeError as exc:
+        if "timeout" in str(exc).casefold():
+            raise OCRProcessingError("Tesseract timed out") from exc
+        raise
 
     words = []
     confidences = []
@@ -234,13 +275,14 @@ def _candidate_score(candidate: OCRCandidate) -> float:
 
 
 def extract_text(image_path: Path, settings: Settings) -> OCRResult:
-    """Try PaddleOCR first, then fall back to Tesseract."""
+    """Try PaddleOCR first, with optional Tesseract fallback."""
 
     # 1. Try PaddleOCR.
     try:
         paddle_candidate = _run_paddle_ocr(image_path)
 
-        if paddle_candidate.text:
+        if paddle_candidate.text and paddle_candidate.text.strip():
+            paddle_text = paddle_candidate.text.strip()
             confidence = (
                 paddle_candidate.confidence * 100
                 if paddle_candidate.confidence is not None
@@ -248,19 +290,25 @@ def extract_text(image_path: Path, settings: Settings) -> OCRResult:
             )
 
             return OCRResult(
-                text=paddle_candidate.text,
+                text=paddle_text,
                 confidence=confidence,
-                candidates=(paddle_candidate.text,),
+                candidates=(paddle_text,),
                 candidate_results=(
                     OCRCandidate(
-                        text=paddle_candidate.text,
+                        text=paddle_text,
                         confidence=confidence,
                     ),
                 ),
             )
 
-    except Exception as exc:
+        raise OCRProcessingError("PaddleOCR returned no usable text")
+    except OCRProcessingError as exc:
+        if settings.paddleocr_only:
+            raise
         print(f"PADDLEOCR ERROR: {exc}", flush=True)
+
+    if settings.paddleocr_only:
+        raise OCRProcessingError("PaddleOCR failed")
 
     # 2. Tesseract fallback.
     if settings.tesseract_cmd:
@@ -293,7 +341,9 @@ def extract_text(image_path: Path, settings: Settings) -> OCRResult:
         ]
 
         if not valid_results:
-            return OCRResult("", None)
+            raise OCRProcessingError(
+                "OCR processing failed: no usable text"
+            )
 
         best_result = max(
             valid_results,
@@ -307,7 +357,7 @@ def extract_text(image_path: Path, settings: Settings) -> OCRResult:
             candidate_results=tuple(results),
         )
 
+    except OCRProcessingError:
+        raise
     except Exception as exc:
-        raise OCRProcessingError(
-            "OCR processing failed"
-        ) from exc
+        raise OCRProcessingError("OCR processing failed") from exc

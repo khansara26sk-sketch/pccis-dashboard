@@ -218,3 +218,12 @@ export const updateExtractedFields = async (
 
   return response.data;
 };
+
+export const retryOcrProcessing = async (inspectionId, evidenceId) => {
+  const response = await apiClient.post(
+    `/api/inspections/${inspectionId}/evidence/${evidenceId}/preprocess`,
+    {},
+    { timeout: 240000 }
+  );
+  return response.data;
+};

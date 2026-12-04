@@ -7,6 +7,7 @@ from app.models import (
     ExtractedField,
     ImageEvidence,
     Inspection,
+    InspectionStatus,
     OCRStatus,
     OverallResult,
     RuleResult,
@@ -99,11 +100,6 @@ def run_compliance_checks(
             or extracted_fields.get("packed_date")
         )
 
-    has_usable_extraction = any(
-    value is not None and str(value).strip()
-    for value in extracted_fields.values()
-)
-
     if has_extraction_records:
         evaluations = evaluate_all_rules(extracted_fields)
     else:
@@ -143,6 +139,7 @@ def run_compliance_checks(
 
     overall_result = _calculate_overall_result(evaluations)
     inspection.overall_result = overall_result
+    inspection.status = InspectionStatus.ANALYZED
 
     record_event(
         db,

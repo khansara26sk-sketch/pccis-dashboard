@@ -20,6 +20,7 @@ class ExtractedFieldRead(BaseModel):
     evidence_id: int | None
     field_name: str
     extracted_value: str | None
+    status: str
     confidence: float | None
     source_text: str | None
     manually_corrected: bool

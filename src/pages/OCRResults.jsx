@@ -19,6 +19,7 @@ import {
 
 import EmptyState from '../components/common/EmptyState';
 import ProductFields from '../components/inspection/ProductFields';
+import { useAuth } from '../context/AuthContext';
 
 import { MOCK_OCR_RESPONSE } from '../services/mockOcrResponse';
 import { MOCK_PRODUCT_FIELDS_PREVIEW } from '../services/mockProductFields';
@@ -32,6 +33,7 @@ import {
   fetchOcrResult,
   fetchExtractedFields,
   updateExtractedFields,
+  retryOcrProcessing,
 } from '../services/ocrService';
 
 const cardClass =
@@ -159,6 +161,7 @@ function ConfidenceDisplay({ confidence }) {
 }
 
 export default function OCRResults() {
+  const { user } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -189,6 +192,7 @@ export default function OCRResults() {
   const [extractedFields, setExtractedFields] = useState(null);
 
   const [isLoadingResult, setIsLoadingResult] = useState(false);
+  const [isRetrying, setIsRetrying] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [fieldsError, setFieldsError] = useState('');
 
@@ -306,22 +310,17 @@ export default function OCRResults() {
 
       setOcrResult(result);
 
-      if (String(result.status).toLowerCase() === 'completed') {
-        try {
-          const fields = await fetchExtractedFields(
-            inspectionId,
-            evidenceId
-          );
-
-          setExtractedFields(fields);
-        } catch (error) {
-          console.error('Failed to load extracted fields:', error);
-          setFieldsError(
-            error.message || 'Product fields could not be loaded.'
-          );
-        }
-      } else {
-        setExtractedFields(null);
+      try {
+        const fields = await fetchExtractedFields(
+          inspectionId,
+          evidenceId
+        );
+        setExtractedFields(fields);
+      } catch (error) {
+        console.error('Failed to load extracted fields:', error);
+        setFieldsError(
+          error.message || 'Product fields could not be loaded.'
+        );
       }
     } catch (error) {
       console.error('Failed to load OCR result:', error);
@@ -335,6 +334,24 @@ export default function OCRResults() {
       setIsLoadingResult(false);
     }
   }, [hasIdentifiers, inspectionId, evidenceId]);
+
+  const handleRetryOcr = async () => {
+    if (!hasIdentifiers || isRetrying) return;
+
+    setIsRetrying(true);
+    setLoadError('');
+    try {
+      await retryOcrProcessing(inspectionId, evidenceId);
+      await Promise.all([loadOcrResult(), loadHistory()]);
+    } catch (error) {
+      await loadOcrResult();
+      setLoadError(
+        `OCR retry could not be confirmed. Current status was refreshed. ${error.message}`
+      );
+    } finally {
+      setIsRetrying(false);
+    }
+  };
 
   useEffect(() => {
     if (isDemoMode) {
@@ -366,6 +383,7 @@ export default function OCRResults() {
   const isFailed =
     normalizedStatus === 'failed' ||
     normalizedStatus === 'error';
+  const canRetryOcr = ['Inspector', 'Admin'].includes(user?.role);
 
   // Poll while OCR is processing
   useEffect(() => {
@@ -559,6 +577,17 @@ export default function OCRResults() {
               <RefreshCw className={`h-4 w-4 ${isLoadingResult ? 'animate-spin' : ''}`} />
               Refresh
             </button>
+            {isFailed && canRetryOcr && (
+              <button
+                type="button"
+                onClick={handleRetryOcr}
+                disabled={isRetrying || isLoadingResult}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#15803D] px-3.5 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                <RefreshCw className={`h-4 w-4 ${isRetrying ? 'animate-spin' : ''}`} />
+                {isRetrying ? 'Retrying OCR' : 'Retry OCR'}
+              </button>
+            )}
           </div>
         </header>
 

@@ -46,9 +46,9 @@ export default function ActivityLineChart({ data = [] }) {
           margin={{ top: 10, right: 10, left: -20, bottom: 0 }}
         >
           <defs>
-            <linearGradient id="colorCompliant" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="#16A34A" stopOpacity={0.25} />
-              <stop offset="95%" stopColor="#16A34A" stopOpacity={0.0} />
+            <linearGradient id="colorScreenings" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="5%" stopColor="#15803D" stopOpacity={0.18} />
+              <stop offset="95%" stopColor="#15803D" stopOpacity={0.0} />
             </linearGradient>
             <linearGradient id="colorIssues" x1="0" y1="0" x2="0" y2="1">
               <stop offset="5%" stopColor="#DC2626" stopOpacity={0.25} />
@@ -75,12 +75,12 @@ export default function ActivityLineChart({ data = [] }) {
           />
           <Area
             type="monotone"
-            dataKey="compliant"
-            name="Compliant Packages"
-            stroke={isDark ? '#4ADE80' : '#16A34A'}
+            dataKey="inspections"
+            name="Screenings"
+            stroke={isDark ? '#4ADE80' : '#15803D'}
             strokeWidth={2}
             fillOpacity={1}
-            fill="url(#colorCompliant)"
+            fill="url(#colorScreenings)"
           />
           <Area
             type="monotone"

@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from app.models import (
     AuditEvent, ImageEvidence, Inspection, InspectionStatus, PreprocessingStatus, UserRole,
 )
+from app.models import ExtractedField, OCRStatus
 from app.services import evidence_service
 from app.services.image_service import PreprocessingError
 from tests.helpers import make_image
@@ -192,6 +193,49 @@ def test_image_limit_per_inspection(setup, configure_settings):
 def test_upload_to_missing_inspection_is_404(setup):
     client, _, headers, _ = setup
     assert upload(client, 99999, make_image("PNG"), headers=headers).status_code == 404
+
+
+def test_submitted_inspection_rejects_new_evidence(setup, db):
+    client, inspection, headers, _ = setup
+    evidence = ImageEvidence(
+        inspection_id=inspection.id,
+        original_filename="ready-label.png",
+        stored_filename="ready-label.png",
+        file_path="originals/ready-label.png",
+        content_type="image/png",
+        preprocessing_status=PreprocessingStatus.COMPLETED,
+        ocr_status=OCRStatus.COMPLETED,
+    )
+    db.add(evidence)
+    db.flush()
+    db.add(
+        ExtractedField(
+            inspection_id=inspection.id,
+            evidence_id=evidence.id,
+            field_name="ocr_text",
+            extracted_value="Verified label text",
+        )
+    )
+    db.commit()
+
+    screening = client.post(
+        f"/api/inspections/{inspection.id}/compliance/run",
+        headers=headers,
+    )
+    assert screening.status_code == 200
+    submitted = client.post(
+        f"/api/inspections/{inspection.id}/submit",
+        headers=headers,
+    )
+    assert submitted.status_code == 200
+
+    response = upload(
+        client,
+        inspection.id,
+        make_image("PNG"),
+        headers=headers,
+    )
+    assert response.status_code == 409
 
 
 def test_other_users_cannot_access_an_inspections_evidence(setup, create_user, auth_headers):

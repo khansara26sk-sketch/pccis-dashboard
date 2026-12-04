@@ -6,7 +6,10 @@ export default function UploadDropzone({
   previewUrl,
   onFileSelect,
   onClear,
-  uploadProgress = null
+  uploadProgress = null,
+  maxFileSizeMb = null,
+  onInvalid,
+  disabled = false,
 }) {
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef(null);
@@ -24,6 +27,7 @@ export default function UploadDropzone({
   const handleDrop = (e) => {
     e.preventDefault();
     setIsDragOver(false);
+    if (disabled) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       const droppedFile = e.dataTransfer.files[0];
       if (isValidFile(droppedFile)) {
@@ -33,6 +37,7 @@ export default function UploadDropzone({
   };
 
   const handleFileChange = (e) => {
+    if (disabled) return;
     if (e.target.files && e.target.files.length > 0) {
       const selected = e.target.files[0];
       if (isValidFile(selected)) {
@@ -42,8 +47,22 @@ export default function UploadDropzone({
   };
 
   const isValidFile = (f) => {
-    const validTypes = ['image/jpeg', 'image/jpg', 'image/png'];
-    return validTypes.includes(f.type) || /\.(jpe?g|png)$/i.test(f.name);
+    const validTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    const validExtension = /\.(jpe?g|png|webp)$/i.test(f.name);
+    if (!validTypes.includes(f.type) && !validExtension) {
+      onInvalid?.('Choose a JPEG, PNG, or WebP image.');
+      return false;
+    }
+
+    if (
+      Number.isFinite(maxFileSizeMb) &&
+      f.size > maxFileSizeMb * 1024 * 1024
+    ) {
+      onInvalid?.(`This image exceeds the server limit of ${maxFileSizeMb} MB.`);
+      return false;
+    }
+
+    return true;
   };
 
   const formatFileSize = (bytes) => {
@@ -60,8 +79,8 @@ export default function UploadDropzone({
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          onClick={() => fileInputRef.current?.click()}
-          className={`cursor-pointer rounded-2xl border-2 border-dashed p-8 sm:p-12 text-center transition-all duration-200 flex flex-col items-center justify-center ${
+          onClick={() => !disabled && fileInputRef.current?.click()}
+          className={`${disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'} rounded-2xl border-2 border-dashed p-8 sm:p-12 text-center transition-all duration-200 flex flex-col items-center justify-center ${
             isDragOver
               ? 'border-[#15803D] bg-[#F0FDF4] dark:bg-[#173D26]/40'
               : 'border-[#E5EDE6] dark:border-[#29382D] bg-white dark:bg-[#19241C] hover:border-[#15803D]/60 dark:hover:border-[#4ADE80]/50'
@@ -70,7 +89,8 @@ export default function UploadDropzone({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/png, image/jpeg, image/jpg"
+            accept="image/png, image/jpeg, image/jpg, image/webp"
+            disabled={disabled}
             onChange={handleFileChange}
             className="hidden"
           />
@@ -90,9 +110,11 @@ export default function UploadDropzone({
           </p>
 
           <div className="mt-4 flex items-center gap-3 text-[11px] text-[#647067] dark:text-[#A3B3A6]">
-            <span>Supports JPG, JPEG, PNG</span>
+            <span>Supports JPG, JPEG, PNG, WebP</span>
             <span>•</span>
-            <span>Max file size: 25 MB</span>
+            <span>
+              Max file size: {Number.isFinite(maxFileSizeMb) ? `${maxFileSizeMb} MB` : 'enforced by server'}
+            </span>
           </div>
         </div>
       ) : (
@@ -120,6 +142,7 @@ export default function UploadDropzone({
                 <button
                   type="button"
                   onClick={onClear}
+                  disabled={disabled}
                   className="p-1.5 rounded-lg text-[#647067] hover:text-[#DC2626] hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
                   title="Remove image"
                 >

@@ -85,6 +85,7 @@ def test_complete_inspection_workflow(
     correction_response = client.patch(
         f"/api/inspections/{inspection_id}/evidence/{evidence_id}/fields",
         json={
+            "product_name": "Basmati Rice (corrected)",
             "net_quantity": "1 kg",
             "mrp": "120.00",
             "manufacturer": "Bharat Rice Mills Pvt Ltd",
@@ -94,8 +95,14 @@ def test_complete_inspection_workflow(
         headers=inspector_headers,
     )
     assert correction_response.status_code == 200
+    assert correction_response.json()["fields"]["product_name"] == "Basmati Rice (corrected)"
     assert correction_response.json()["fields"]["net_quantity"] == "1 kg"
     assert correction_response.json()["field_statuses"]["net_quantity"] == "verified"
+    inspection_detail = client.get(
+        f"/api/inspections/{inspection_id}",
+        headers=inspector_headers,
+    )
+    assert inspection_detail.json()["product_name"] == "Basmati Rice (corrected)"
 
     # 6. Run compliance screening (uses manually corrected fields)
     compliance_response = client.post(
@@ -118,7 +125,15 @@ def test_complete_inspection_workflow(
     assert saved_compliance_response.status_code == 200
     assert len(saved_compliance_response.json()["rules"]) == 8
 
-    # 8. Submit review as Senior Officer
+    # 8. Inspector submits the screened inspection to the officer queue
+    submission_response = client.post(
+        f"/api/inspections/{inspection_id}/submit",
+        headers=inspector_headers,
+    )
+    assert submission_response.status_code == 200
+    assert submission_response.json()["review_status"] == "in_review"
+
+    # 9. Senior Officer submits a review
     review_response = client.post(
         f"/api/inspections/{inspection_id}/reviews",
         json={
@@ -131,7 +146,7 @@ def test_complete_inspection_workflow(
     assert review_response.status_code == 201
     assert review_response.json()["inspection_id"] == inspection_id
 
-    # 9. Verify review history
+    # 10. Verify review history
     reviews_response = client.get(
         f"/api/inspections/{inspection_id}/reviews",
         headers=inspector_headers,
@@ -140,7 +155,7 @@ def test_complete_inspection_workflow(
     assert reviews_response.status_code == 200
     assert len(reviews_response.json()["reviews"]) == 1
 
-    # 10. Verify final inspection report
+    # 11. Verify final inspection report
     report_response = client.get(
         f"/api/inspections/{inspection_id}/report",
         headers=inspector_headers,
@@ -155,7 +170,7 @@ def test_complete_inspection_workflow(
     assert len(report["compliance_results"]) == 8
     assert len(report["reviews"]) == 1
 
-    # 11. Download PDF report
+    # 12. Download PDF report
     pdf_response = client.get(
         f"/api/inspections/{inspection_id}/report/pdf",
         headers=inspector_headers,
@@ -164,7 +179,7 @@ def test_complete_inspection_workflow(
     assert pdf_response.headers["content-type"] == "application/pdf"
     assert pdf_response.content.startswith(b"%PDF")
 
-    # 12. Verify audit events recorded in database
+    # 13. Verify audit events recorded in database
     audit_events = db.scalars(
         select(AuditEvent)
         .where(AuditEvent.inspection_id == inspection_id)
@@ -175,4 +190,5 @@ def test_complete_inspection_workflow(
     assert "evidence.uploaded" in actions
     assert "evidence.ocr_completed" in actions
     assert "compliance.checks_completed" in actions
+    assert "inspection.submitted_for_review" in actions
     assert "inspection.review_submitted" in actions

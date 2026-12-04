@@ -21,6 +21,7 @@ import {
 } from '../services/inspectionReportService';
 import { getApiErrorMessage } from '../services/apiError';
 import { formatDate } from '../utils/formatters';
+import { mapReportProductFields } from '../utils/reportProductFields';
 
 const cardClass =
   'rounded-2xl border border-[#E5EDE6] bg-white shadow-[0_2px_8px_rgba(21,128,61,0.03)] dark:border-[#29382D] dark:bg-[#19241C]';
@@ -255,21 +256,10 @@ export default function InspectionReport() {
     : [];
   const reviews = Array.isArray(report.reviews) ? report.reviews : [];
 
-  const productFields = extractedFields.map((field) => ({
-    id: field?.id,
-    label: `${humanizeFieldName(field?.field_name)}${
-      field?.manually_corrected ? ' (corrected)' : ''
-    }`,
-    value:
-      typeof field?.extracted_value === 'string' &&
-      field.extracted_value.trim()
-        ? field.extracted_value
-        : null,
-    ...(typeof field?.confidence === 'number' &&
-    Number.isFinite(field.confidence)
-      ? { confidence: field.confidence }
-      : {}),
-  }));
+  const productFields = mapReportProductFields(
+    extractedFields,
+    humanizeFieldName
+  );
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
