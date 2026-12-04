@@ -122,6 +122,7 @@ def read_reports_analytics(
     current_user: CurrentUser,
     db: DbSession,
     range: str = "Last 30 Days",
+    category: str = "All",
 ):
     allowed_ranges = {
         "Last 7 Days",
@@ -140,4 +141,5 @@ def read_reports_analytics(
         db,
         current_user,
         range,
+        category,
     )

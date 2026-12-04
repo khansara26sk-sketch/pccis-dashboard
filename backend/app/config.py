@@ -47,15 +47,15 @@ class Settings:
     allowed_image_formats: tuple[str, ...] = SUPPORTED_IMAGE_FORMATS
     max_image_pixels: int = 40_000_000
     max_images_per_inspection: int = 10
+
     preprocessing: PreprocessingSettings = field(
         default_factory=PreprocessingSettings
     )
 
     # OCR configuration
-    # None means pytesseract will search for Tesseract through system PATH.
     tesseract_cmd: str | None = None
+    paddleocr_only: bool = True
     enable_groq_extraction: bool = True
-    paddleocr_only: bool = False
 
     @property
     def max_upload_size_bytes(self) -> int:
@@ -129,7 +129,9 @@ def _env_bool(name: str, default: bool) -> bool:
     if value in ("0", "false", "no", "off"):
         return False
 
-    raise RuntimeError(f"{name} must be true or false, got {raw!r}")
+    raise RuntimeError(
+        f"{name} must be true or false, got {raw!r}"
+    )
 
 
 def _load_image_formats() -> tuple[str, ...]:
@@ -337,16 +339,10 @@ def load_settings() -> Settings:
         ),
         preprocessing=preprocessing,
 
-        # OCR: use configured executable or system PATH.
+        # OCR configuration
         tesseract_cmd=os.getenv("TESSERACT_CMD") or None,
-        enable_groq_extraction=_env_bool(
-            "ENABLE_GROQ_EXTRACTION",
-            True,
-        ),
-        paddleocr_only=_env_bool(
-            "PADDLEOCR_ONLY",
-            False,
-        ),
+        paddleocr_only=_env_bool("PADDLEOCR_ONLY", True),
+        enable_groq_extraction=_env_bool("ENABLE_GROQ_EXTRACTION", True),
     )
 
 

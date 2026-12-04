@@ -23,6 +23,8 @@ function DashboardRedirect() {
   const { user } = useAuth();
   return <Navigate to={getDashboardPathForRole(user?.role)} replace />;
 }
+const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID?.trim() || '';
+
 
 export default function App() {
   return (
